@@ -84,6 +84,7 @@ jobs:
             exit 1
           fi
           echo "原版 Windows-MCP 由 Jeomon George 和贡献者开发，增强版由 MythrynOS 维护。个人版由 lcjlk 独立维护。详见 [来源与许可](https://github.com/$GH_REPO/blob/$GITHUB_SHA/NOTICE.md)。" > notes.md
+          title="Windows MCP Personal $tag"
           if [[ "$tag" == v0.5.0 ]]; then
             echo >> notes.md
             echo '首个个人版发行包包含虚拟指针、顶部操作进度窗、精简回执和窗口失焦恢复。失焦累计 15 秒后终止批次并请求最小化，空闲后返回原客户端。' >> notes.md
@@ -92,6 +93,20 @@ jobs:
             echo 'DeepSeek Harness Desktop 0.3.x 快速接入。运行 `Install.cmd --dsh` 预检，`Install.cmd --dsh --apply` 备份并接入。支持离线缓存复用、独立缓存回退和工具按需加载。' >> notes.md
             echo >> notes.md
             echo 'DSH Desktop 0.3.x quick setup. Preview with `Install.cmd --dsh`. Use `Install.cmd --dsh --apply` to back up and register the service. Includes offline cache reuse, isolated fallback and on-demand tools.' >> notes.md
+          elif [[ "$tag" == v0.6.0 ]]; then
+            title="$title · 四模型共存版 · Four-Client Coexistence Edition"
+            echo >> notes.md
+            echo 'Codex · DeepSeek Harness · VS Code · Antigravity' >> notes.md
+            echo >> notes.md
+            echo '四个客户端共用一份安装，各自启动独立的 stdio 服务。同一 Windows 登录会话内，桌面操作自动按先后顺序执行，整个 `Batch` 占一轮。进度窗显示当前客户端和等待数。已实测四进程顺序执行和排队中取消。' >> notes.md
+            echo >> notes.md
+            echo '升级后请重启各客户端的 MCP 服务，逐一调用 `ControlStatus` 确认 `desktop_queue.policy` 为 `fifo`。旧进程不参与排队。' >> notes.md
+            echo >> notes.md
+            echo 'Install once and run a separate stdio server per client. Within one Windows login session, desktop input runs in arrival order, with one turn per `Batch`. The progress strip shows the active client and waiting count. Four-process tests verified FIFO execution and cancellation while queued.' >> notes.md
+            echo >> notes.md
+            echo 'Restart each MCP server after upgrading. Check that `ControlStatus` reports `desktop_queue.policy` as `fifo` in every client. Older processes do not participate.' >> notes.md
+            echo >> notes.md
+            echo "[中文安装与接入](https://github.com/$GH_REPO/blob/$tag/README.md#zh) · [English setup](https://github.com/$GH_REPO/blob/$tag/README.md#en)" >> notes.md
           fi
-          gh release create "$tag" Windows-MCP-Personal.zip SHA256SUMS.txt --verify-tag --target "$GITHUB_SHA" --draft --title "Windows MCP Personal $tag" --notes-file notes.md --generate-notes
+          gh release create "$tag" Windows-MCP-Personal.zip SHA256SUMS.txt --verify-tag --target "$GITHUB_SHA" --draft --title "$title" --notes-file notes.md --generate-notes
           gh release edit "$tag" --draft=false

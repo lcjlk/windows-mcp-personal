@@ -2,7 +2,11 @@
 
 [简体中文](#zh) · [English](#en) · [Download ZIP](https://github.com/lcjlk/windows-mcp-personal/releases/latest/download/Windows-MCP-Personal.zip) · [Releases](https://github.com/lcjlk/windows-mcp-personal/releases/latest) · [CI](https://github.com/lcjlk/windows-mcp-personal/actions/workflows/release.yml)
 
-**Windows x64 · Local MCP over stdio · v0.6.0**
+**v0.6.0 四模型共存版 · Four-Client Coexistence Edition**
+
+Codex · DeepSeek Harness · VS Code · Antigravity
+
+Windows x64 · Local MCP over stdio
 
 <a id="zh"></a>
 
@@ -12,7 +16,11 @@
 
 [版本对比](#compare-zh) · [安装](#install-zh) · [接入客户端](#clients-zh) · [实测与排错](#test-zh) · [署名与许可](#credits)
 
-### 多个客户端共用桌面
+### 四模型共存版怎么用
+
+**安装一份，四个客户端分别启动自己的服务。** 将 Codex、DeepSeek Harness、VS Code 和 Antigravity 的 `command` 指向同一个安装目录中的 `.venv\Scripts\windows-mcp.exe`，分别保留各自的参数和环境变量。排队由本机 MCP 服务处理，客户端可以自由选择模型。
+
+**升级后先验证。** 在每个客户端的新会话中调用一次 `ControlStatus`，确认 `desktop_queue.policy` 为 `fifo`。如果缺少 `desktop_queue`，先核对启动路径，再重启相应的 MCP 服务。仍无变化时，保存工作并完全退出客户端及后台进程后再打开。确认所有参与方都已接入队列，再并发操作桌面。
 
 从 0.6.0 起，同一 Windows 登录会话内的 Personal stdio 进程默认按先后顺序排队。每次点击、输入、快捷键或整次 `Batch` 独占一轮，连续操作应合并到一个绑定唯一窗口的批次。不同调用之间会交接，模型思考期间不会长期占用桌面。观察、截图、状态查询无需排队。只有使用新版服务的客户端参与，旧进程需重启，其他软件和物理鼠标不受锁限制。
 
@@ -24,12 +32,13 @@
 
 下面比较的是本分支采用的两个固定版本。各项目独立编号，版本号不能跨项目比较。
 
-| 需求 | [原版 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | [增强版 Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | 个人版 Personal 0.5.0 |
+| 需求 | [原版 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | [增强版 Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | 个人版 Personal 0.6.0 |
 | --- | --- | --- | --- |
 | 看窗口、执行操作 | 桌面快照、键鼠、文件和系统工具 | 增加 `WindowState` 增量读取、本地 OCR、`Batch` 和操作配方 | 沿用增强版窗口和批处理能力，默认只开放选定桌面工具 |
 | 减少模型上下文 | 可筛选工具 | 按窗口返回差异，合并连续动作 | 再压缩重复控件和成功回执，保留定位、读取和错误信息，窗口缓存上限 32 个 |
 | 人和 AI 共用电脑 | 使用系统指针 | 使用系统指针 | 默认通过 UI Automation 操作支持的控件，显示独立指针标记和顶部进度窗 |
 | 中途切走 | 无下述恢复流程 | 无下述恢复流程 | 每 3 秒检查空闲，累计等待 15 秒后停止，按条件最小化并延迟返回 |
+| 多个 AI 同时发出操作 | 无 Personal 队列 | 无 Personal 队列 | 按到达顺序执行，整个 `Batch` 占一轮，进度窗显示等待数 |
 | 权限与配置 | 原生 CLI 选择工具 | 安装默认请求提权，可选普通模式，导出 4 种格式 | 默认当前权限，可先观察，导出 7 份片段，只做自检和导出，不写客户端 |
 
 **能省多少 token？** 用 `o200k_base` 测量同一简体中文示例，关闭和开启精简模式时，服务说明为 373 → 119，10 次等待的成功回执为 118 → 7，60 行模拟 Button 数据为 960 → 727。这些数字只统计指定文本，不含工具定义、图片或模型推理，不能直接推算整次任务费用。
@@ -68,9 +77,9 @@ $expected = ((Get-Content .\SHA256SUMS.txt -First 1) -split '\s+')[0]
 
 ### 接入客户端
 
-[Codex](#codex-zh) · [VS Code](#vs-code-zh) · [Cursor](#cursor-zh) · [Claude Desktop](#claude-desktop-zh) · [Gemini CLI](#gemini-cli-zh) · [DSH](#dsh-zh) · [ChatGPT](#chatgpt-zh)
+[Codex](#codex-zh) · [VS Code](#vs-code-zh) · [Antigravity](#antigravity-zh) · [Cursor](#cursor-zh) · [Claude Desktop](#claude-desktop-zh) · [Gemini CLI](#gemini-cli-zh) · [DSH](#dsh-zh) · [ChatGPT](#chatgpt-zh)
 
-以下步骤适用于能在同一 Windows 桌面启动本地进程的客户端。**只选一份片段**，先备份目标文件。JSON 文件不存在时可复制整份并改为目标文件名。已有文件时只合并对应节点下的 `windows-mcp-personal`，完整保留 `command`、`args`、`env` 和其他服务。不要拼接两个 JSON 根对象。片段含本机绝对路径，请勿提交。
+以下步骤适用于能在同一 Windows 桌面启动本地进程的客户端。**每个客户端选择一份对应片段**，先备份目标文件。JSON 文件不存在时可复制整份并改为目标文件名。已有文件时只合并对应节点下的 `windows-mcp-personal`，完整保留 `command`、`args`、`env` 和其他服务。不要拼接两个 JSON 根对象。片段含本机绝对路径，请勿提交。
 
 <a id="codex-zh"></a>
 
@@ -86,6 +95,14 @@ $expected = ((Get-Content .\SHA256SUMS.txt -First 1) -split '\s+')[0]
 
 1. 在本机窗口按 `Ctrl+Shift+P`，执行 `MCP: Open User Configuration`。仅当前项目使用时也可以编辑 `.vscode/mcp.json`，不要提交本机路径。
 2. 从 `vscode.mcp.json` 合并到 **`servers`**，保留 `"type": "stdio"`。用 `MCP: List Servers` 选择服务并启动或重启，确认信任后在聊天工具列表检查 `WindowState`。
+
+<a id="antigravity-zh"></a>
+
+#### [Antigravity](https://antigravity.google/docs/mcp/?tab=ide)
+
+1. 从 Antigravity 的 MCP 管理页打开配置文件。若使用全局配置，可检查 `%USERPROFILE%\.gemini\config\mcp_config.json`。以客户端实际打开的文件为准。
+2. 将导出目录中 `mcp.json` 的 `windows-mcp-personal` 条目合并到 **`mcpServers`** 下。在该条目的 `env` 中设置 `"WINDOWS_MCP_CLIENT": "antigravity"`，保留其他设置。
+3. 保存并刷新服务列表，必要时重启客户端。新建会话，调用 `ControlStatus` 确认 `desktop_queue.policy` 为 `fifo`。
 
 <a id="cursor-zh"></a>
 
@@ -143,6 +160,8 @@ ChatGPT 网页的远程 MCP 连接器无法直接运行本机 EXE。不要把桌
 
 ### 第一次实测与排错
 
+**v0.6.0 排队实测**　按 Codex、DeepSeek Harness、VS Code、Antigravity 的顺序编号 1–4。测试程序读取四份客户端配置，启动四个独立的 stdio 服务，每个批次在同一个 Windows 测试窗口触发两次自己的按钮。窗口依次收到 `11 → 22 → 33 → 44`。第二轮取消等待中的 2 号，收到 `11 → 33 → 44`。测试覆盖 MCP 服务和原生控件，未向四个模型发送对话。开发者可在空闲的 Windows 桌面从源码运行 [排队测试](https://github.com/lcjlk/windows-mcp-personal/blob/v0.6.0/scripts/check_desktop_queue.py)，脚本使用内置测试配置，请保持测试窗口在前台。
+
 **观察模式**　先关掉敏感窗口，在客户端发送下面这句话。
 
 > 只调用 windows-mcp-personal 的 WindowState，列出前台窗口标题和三个可见控件。不要截图、点击或输入。
@@ -185,7 +204,11 @@ Let an AI client inspect Windows controls, fill forms and operate apps. **The de
 
 [Compare editions](#compare-en) · [Install](#install-en) · [Connect a client](#clients-en) · [Test and troubleshoot](#test-en) · [Credits](#credits)
 
-### Sharing the desktop across clients
+### Using the Four-Client Coexistence Edition
+
+**Install once and let each client start its own server.** Point `command` in Codex, DeepSeek Harness, VS Code and Antigravity to the same `.venv\Scripts\windows-mcp.exe` in the installation directory. Keep each client's arguments and environment settings. The local MCP servers coordinate input independently of model choice.
+
+**Check each client after upgrading.** Call `ControlStatus` once in a new session and look for `desktop_queue.policy` set to `fifo`. If `desktop_queue` is missing, check the launch path and restart that MCP server. If needed, save your work and fully exit the client and its background processes before reopening it. Verify every participant before running desktop actions concurrently.
 
 Starting with 0.6.0, Personal stdio servers in the same Windows login session queue desktop input in arrival order. Each click, keystroke or entire `Batch` takes one turn. Group related steps into a single window-bound batch. Separate calls can interleave while models think. Observation, screenshots and status queries can proceed independently. Restart older servers to participate. Physical input and unrelated programs remain outside this queue.
 
@@ -197,12 +220,13 @@ The progress strip shows the active client and waiting count. `ControlStatus.des
 
 These are the exact revisions used by this fork. Each project numbers its releases independently.
 
-| Need | [Original 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | [Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | Personal 0.5.0 |
+| Need | [Original 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | [Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | Personal 0.6.0 |
 | --- | --- | --- | --- |
 | Inspect and act | Desktop snapshots, input, file and system tools | Adds incremental `WindowState`, local OCR, `Batch` and recipes | Keeps window and batch features with a smaller default desktop tool list |
 | Context usage | Select tools | Requests window changes and groups actions | Also condenses repeated controls and success messages, retains reads and errors, caches up to 32 windows |
 | Share the desktop | System pointer | System pointer | Uses UI Automation on supported controls, with a separate target marker and top progress strip |
 | Switch apps mid-task | No recovery sequence described here | No recovery sequence described here | Checks idle time every 3 seconds, stops after 15 seconds of cumulative waiting, can minimize and return later |
+| Concurrent AI requests | No Personal queue | No Personal queue | FIFO input, one turn per `Batch`, waiting count on the progress strip |
 | Setup | Native CLI tool selection | Requests elevation by default, supports standard privileges and four export formats | Runs at current privileges, offers observation mode and a local self-test, exports seven snippets without editing clients |
 
 **What does compact mode save?** With `o200k_base` on the same Chinese samples, server instructions went from 373 to 119 tokens, a receipt for ten waits from 118 to 7, and 60 simulated Button rows from 960 to 727. These text counts exclude tool schemas, images and reasoning. They do not predict total task cost.
@@ -241,9 +265,9 @@ Double-clicking installs the standard profile without a self-test. An elevated t
 
 ### Connect a client
 
-[Codex](#codex-en) · [VS Code](#vs-code-en) · [Cursor](#cursor-en) · [Claude Desktop](#claude-desktop-en) · [Gemini CLI](#gemini-cli-en) · [DSH](#dsh-en) · [ChatGPT](#chatgpt-en)
+[Codex](#codex-en) · [VS Code](#vs-code-en) · [Antigravity](#antigravity-en) · [Cursor](#cursor-en) · [Claude Desktop](#claude-desktop-en) · [Gemini CLI](#gemini-cli-en) · [DSH](#dsh-en) · [ChatGPT](#chatgpt-en)
 
-Use a host that can start a local process on the same Windows desktop. Back up the destination and **choose one snippet**. For a new JSON file, copy the whole snippet under the destination filename. For an existing file, merge only `windows-mcp-personal` under the indicated key. Keep its full `command`, `args` and `env` along with other servers. Never append two JSON roots. Keep exported absolute paths out of Git.
+Use a host that can start a local process on the same Windows desktop. Back up the destination and **choose one matching snippet per client**. For a new JSON file, copy the whole snippet under the destination filename. For an existing file, merge only `windows-mcp-personal` under the indicated key. Keep its full `command`, `args` and `env` along with other servers. Never append two JSON roots. Keep exported absolute paths out of Git.
 
 <a id="codex-en"></a>
 
@@ -259,6 +283,14 @@ Use a host that can start a local process on the same Windows desktop. Back up t
 
 1. In a local window, press `Ctrl+Shift+P` and run `MCP: Open User Configuration`. For a single project, use `.vscode/mcp.json` and keep local paths out of commits.
 2. Merge `vscode.mcp.json` under **`servers`**, keeping `"type": "stdio"`. Run `MCP: List Servers`, select the server and start or restart it. Review the trust prompt and look for `WindowState` in chat tools.
+
+<a id="antigravity-en"></a>
+
+#### [Antigravity](https://antigravity.google/docs/mcp/?tab=ide)
+
+1. Open the configuration file from Antigravity's MCP manager. For a global setup, check `%USERPROFILE%\.gemini\config\mcp_config.json`. Use the file opened by your client.
+2. Merge the `windows-mcp-personal` entry from the exported `mcp.json` under **`mcpServers`**. Set `"WINDOWS_MCP_CLIENT": "antigravity"` in that entry's `env`, preserving its other settings.
+3. Save and refresh the server list. Restart the client if necessary. In a new session, call `ControlStatus` and check that `desktop_queue.policy` is `fifo`.
 
 <a id="cursor-en"></a>
 
@@ -314,6 +346,8 @@ ChatGPT's remote web connector cannot launch a local EXE directly. Keep this des
 <a id="test-en"></a>
 
 ### First test and troubleshooting
+
+**v0.6.0 queue test** — The harness launched four separate stdio servers from the client configurations for Codex (1), DeepSeek Harness (2), VS Code (3) and Antigravity (4). Each batch invoked its native button twice in a shared Windows test window. The window recorded `11 → 22 → 33 → 44`, then `11 → 33 → 44` when the second request was cancelled while waiting. This exercises the servers and native controls without sending chat requests to models. To reproduce the behavior from source, run the [queue test](https://github.com/lcjlk/windows-mcp-personal/blob/v0.6.0/scripts/check_desktop_queue.py) on an idle Windows desktop with the test window focused. The script uses built-in test profiles.
 
 **Observation** — Close sensitive windows and send this prompt.
 
