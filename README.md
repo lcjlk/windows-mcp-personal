@@ -2,6 +2,8 @@
 
 让支持 MCP 的 Windows 客户端查看窗口、识别中文控件，并按需执行桌面操作。个人发行版 **0.5.0**，基于 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 和 [Windows-MCP Custom](https://github.com/MythrynOS/windows-mcp-custom)。保留原作者及贡献者的 [MIT 许可](LICENSE.md) 和[来源记录](NOTICE.md)。
 
+[下载最新正式版本](https://github.com/lcjlk/windows-mcp-personal/releases/latest) · [自动测试与发布](https://github.com/lcjlk/windows-mcp-personal/actions/workflows/release.yml) · [发布说明](custom/README.md)
+
 ## 作者与项目来源
 
 这是由 [lcjlk](https://github.com/lcjlk) 维护的非官方个人分支。感谢以下作者和贡献者。

@@ -1,0 +1,92 @@
+name: Windows tests and release
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      ANONYMIZED_TELEMETRY: 'false'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.14.0'
+          enable-cache: false
+      - name: Check source, privacy, author credits and release version
+        shell: pwsh
+        run: |
+          $extra = @()
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $extra = @('--tag', $env:GITHUB_REF_NAME) }
+          uv run --no-project python scripts/verify_release.py @extra
+      - run: uv sync --locked --extra dev
+      - run: .venv/Scripts/python.exe -m pytest -q
+      - name: Verify both stdio profiles
+        run: |
+          .\custom\setup.ps1 -SkipInstall -Check -Observe -ExportClients client-config-observe
+          .\custom\setup.ps1 -SkipInstall -Check -ExportClients client-config
+      - name: Build and validate installer and SHA-256
+        run: |
+          .venv/Scripts/python.exe scripts/build_custom_release.py dist
+          .venv/Scripts/python.exe scripts/verify_release.py --dist dist
+      - name: Stage release assets
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-installer
+          path: |
+            dist/Windows-MCP-Personal.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-personal
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-installer
+      - name: Verify tag and publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...main" --jq .merge_base_commit.sha)" = "$GITHUB_SHA"
+          sha256sum --check --strict SHA256SUMS.txt
+          test "$(unzip -p Windows-MCP-Personal.zip Windows-MCP-Personal/COMMIT.txt)" = "$GITHUB_SHA"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists. No assets overwritten."
+            exit 1
+          fi
+          echo "原版 Windows-MCP 由 Jeomon George 和贡献者开发，增强版由 MythrynOS 维护。个人版由 lcjlk 独立维护。详见 [来源与许可](https://github.com/$GH_REPO/blob/$GITHUB_SHA/NOTICE.md)。" > notes.md
+          if [[ "$tag" == v0.5.0 ]]; then
+            echo >> notes.md
+            echo '首个个人版发行包包含虚拟指针、顶部操作进度窗、精简回执和窗口失焦恢复。失焦累计 15 秒后终止批次并请求最小化，空闲后返回原客户端。' >> notes.md
+          fi
+          gh release create "$tag" Windows-MCP-Personal.zip SHA256SUMS.txt --verify-tag --target "$GITHUB_SHA" --draft --title "Windows MCP Personal $tag" --notes-file notes.md --generate-notes
+          gh release edit "$tag" --draft=false
