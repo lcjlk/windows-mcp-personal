@@ -219,6 +219,9 @@ def request_pointer(hwnd: int, actions: list[list[int]]) -> str:
     import win32event
     import win32process
 
+    from windows_mcp.desktop import virtual_pointer
+    if virtual_pointer.enabled():
+        raise virtual_pointer.Unavailable("已禁用管理员物理指针操作")
     target = identity(hwnd)
     validate(target, actions)
     if not input_warning(hwnd).startswith("[UIPI]"):
@@ -457,6 +460,9 @@ def _end():
 
 def session_request(op, hwnd, actions=None):
     global _active
+    from windows_mcp.desktop import virtual_pointer
+    if op != "pointer_end" and virtual_pointer.enabled():
+        raise virtual_pointer.Unavailable("已禁用管理员物理指针操作")
     if not _lock.acquire(False):
         return "[SESSION_BUSY] 已有请求进行中，不排队。"
     try:

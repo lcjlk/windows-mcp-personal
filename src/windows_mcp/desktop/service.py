@@ -21,6 +21,7 @@ from PIL import ImageFont, ImageDraw, Image
 from windows_mcp.tree.service import Tree, _excluded_process_names, _window_process_name
 from windows_mcp.desktop import screenshot as screenshot_capture
 from windows_mcp.desktop.control import get_controller
+from windows_mcp.desktop import virtual_pointer as vp
 from windows_mcp.desktop import flash_overlay
 from windows_mcp.infrastructure import safe_get
 from windows_mcp.desktop import control_overlay
@@ -980,6 +981,11 @@ class Desktop:
         else:
             x, y = loc
         self._validate_screen_point(x, y)
+        if vp.enabled():
+            self._refuse_if_blocked(x, y)
+            action = vp.click((x, y), button, clicks)
+            owner.record_step_current()
+            return f"UIA {action}"
         if clicks == 0:
             owner.checkpoint_current()
             uia.SetCursorPos(x, y)
@@ -1049,6 +1055,10 @@ class Desktop:
         self._validate_screen_point(x, y)
         # The modal's focused field would take the keys, so refuse before any input.
         self._refuse_if_blocked(x, y)
+        if vp.enabled():
+            note = vp.write((x, y), text, clear, caret_position, press_enter)
+            owner.record_step_current()
+            return note
         uia.Click(x, y)
         owner.record_step_current()
         if caret_position in ("start", "end"):
@@ -1397,6 +1407,12 @@ class Desktop:
             raise ValueError(f'Invalid direction. Use "{first}" or "{second}".')
         if wheel_times < 1:
             raise ValueError("wheel_times must be 1 or more")
+        if vp.enabled():
+            if loc:
+                self._validate_screen_point(*loc)
+            vp.scroll(loc, type, direction, wheel_times, owner.checkpoint_current)
+            owner.record_step_current()
+            return
         if loc:
             self.move(loc)
         match type:
@@ -1474,6 +1490,8 @@ class Desktop:
         duration: float | int | str | None = None,
     ) -> dict[str, object]:
         owner = get_controller()
+        if vp.enabled():
+            raise vp.Unavailable("虚拟模式不支持拖拽")
         x, y = self._normalize_drag_point(loc, "loc")
         normalized_from_loc = (
             None if from_loc is None else self._normalize_drag_point(from_loc, "from_loc")
@@ -1528,6 +1546,10 @@ class Desktop:
         x, y = loc
         self._validate_screen_point(x, y)
         owner.checkpoint_current()
+        if vp.enabled():
+            vp.mark(x, y)
+            owner.record_step_current()
+            return
         cx, cy = uia.GetCursorPos()
         steps = max(1, min(80, max(abs(x - cx), abs(y - cy)) // 20))
         for step in range(1, steps + 1):
@@ -1538,6 +1560,8 @@ class Desktop:
 
     def shortcut(self, shortcut: str):
         vks = _shortcut_to_vks(shortcut)
+        if vp.enabled():
+            vp.check_buttons()
         owner = get_controller()
         owner.checkpoint_current()
         held: list[int] = []

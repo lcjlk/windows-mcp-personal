@@ -1,8 +1,18 @@
 # Windows MCP Personal
 
-让支持 MCP 的 Windows 客户端查看窗口、识别中文控件，并按需执行桌面操作。个人发行版 **0.2.0**，基于 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 和 [Windows-MCP Custom](https://github.com/MythrynOS/windows-mcp-custom)。保留原作者及贡献者的 [MIT 许可](LICENSE.md) 和[来源记录](NOTICE.md)。
+让支持 MCP 的 Windows 客户端查看窗口、识别中文控件，并按需执行桌面操作。个人发行版 **0.3.0**，基于 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 和 [Windows-MCP Custom](https://github.com/MythrynOS/windows-mcp-custom)。保留原作者及贡献者的 [MIT 许可](LICENSE.md) 和[来源记录](NOTICE.md)。
 
-## 0.2.0 · 顶部进度和精简回执
+## 0.3.0 虚拟指针
+
+个人版导出的配置默认启用虚拟指针。升级时重新导出并替换原有配置，或在服务的 env 中增加 WINDOWS_MCP_POINTER = "virtual"，然后重新连接。旧实例继续使用启动时的配置。直接运行上游 serve 命令时需要显式设置该变量。
+
+- 你的物理鼠标照常使用。MCP 在目标附近短暂显示青绿色 AI 标记，标记允许鼠标穿透。关闭进度窗会同时隐藏标记，指针隔离仍然有效。
+- Move 只标记位置。单击、滚动和填值通过 Windows UI Automation 操作支持相应接口的前台控件。滚动省略坐标时使用上次虚拟位置，不读取物理鼠标位置。
+- 拖拽、真实悬停、右键、中键、连击和管理员物理指针通道在此模式下不可用。遇到不支持的控件，请使用应用提供的键盘导航或请用户处理。不要自动切回系统鼠标或重复提交结果不明确的操作。
+- 两个指针仍共用一个桌面、前台焦点、键盘和剪贴板。用 Batch 的 window 参数绑定目标，切换窗口后重新观察。检测到用户按住鼠标键时会拒绝新的指针操作。不能保证两个人同时编辑同一控件时互不影响。
+- 仅在你愿意共享真实鼠标时，将 WINDOWS_MCP_POINTER 设为 "system" 并重连。不要同时运行旧版和新版操作同一个桌面。
+
+## 0.2.0 顶部进度和精简回执
 
 默认导出的配置开启这两项功能。升级用户请重新导出并替换旧的客户端条目，然后重启连接。仅更新代码不会给旧配置添加开关。
 
@@ -48,7 +58,7 @@
 
 ## 三个版本有什么区别
 
-| 项目 | 原版 0.9.1 | Custom 1.0.1 | Personal 0.2.0 |
+| 项目 | 原版 0.9.1 | Custom 1.0.1 | Personal 0.3.0 |
 | --- | --- | --- | --- |
 | 核心工具 | 通用桌面、文件、进程和系统工具 | 增加 WindowState 和 Batch，支持窗口增量、本地 OCR、连续操作 | 保留 Custom 能力，提供观察和操作两套工具清单 |
 | 启动 | 原生 CLI 可筛选工具 | 默认请求管理员权限，可选普通模式 | 默认当前权限，管理员需明确指定 |

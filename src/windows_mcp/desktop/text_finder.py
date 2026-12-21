@@ -607,6 +607,9 @@ def uia_action_by_text(
         return None
 
     item = matches[index]
+    from windows_mcp.desktop import virtual_pointer
+    if virtual_pointer.enabled():
+        virtual_pointer.mark(item["x"], item["y"])
     ctrl = item.get("ctrl")
     if ctrl is None:
         return None

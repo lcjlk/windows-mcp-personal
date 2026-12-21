@@ -70,6 +70,11 @@ def _emit(event):
 atexit.register(_events.put, None)
 
 
+def pointer(x, y):
+    if os.getenv("WINDOWS_MCP_PROGRESS") == "1":
+        _emit(("pointer", x, y))
+
+
 def begin(tool):
     if sys.platform != "win32" or os.getenv("WINDOWS_MCP_PROGRESS") != "1":
         return None

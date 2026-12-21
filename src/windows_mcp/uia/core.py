@@ -239,6 +239,11 @@ def GetPhysicalCursorPos() -> Tuple[int, int]:
     return point.x, point.y
 
 
+def _guard_system_mouse():
+    if os.getenv("WINDOWS_MCP_POINTER", "system").lower() != "system":
+        raise RuntimeError("[VIRTUAL_POINTER] System mouse injection disabled")
+
+
 def SetCursorPos(x: int, y: int) -> bool:
     """
     SetCursorPos from Win32.
@@ -247,6 +252,7 @@ def SetCursorPos(x: int, y: int) -> bool:
     y: int.
     Return True on success; raise OSError if Windows rejects the movement.
     """
+    _guard_system_mouse()
     # Some failures do not set an extended error. Clear stale errors first and
     # read the native last-error value directly: windll does not use_last_error.
     ctypes.windll.kernel32.SetLastError(0)
@@ -272,6 +278,7 @@ def GetDoubleClickTime() -> int:
 
 def mouse_event(dwFlags: int, dx: int, dy: int, dwData: int, dwExtraInfo: int) -> None:
     """mouse_event from Win32."""
+    _guard_system_mouse()
     ctypes.windll.user32.mouse_event(dwFlags, dx, dy, dwData, dwExtraInfo)
 
 
@@ -1431,6 +1438,8 @@ def SendInput(*inputs) -> int:
     Return int, the number of events that it successfully inserted into the keyboard or mouse input stream.
                 If the function returns zero, the input was already blocked by another thread.
     """
+    if any(ip.type == 0 for ip in inputs):
+        _guard_system_mouse()
     cbSize = ctypes.c_int(ctypes.sizeof(INPUT))
     for ip in inputs:
         ret = ctypes.windll.user32.SendInput(1, ctypes.byref(ip), cbSize)

@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from typing import Annotated, Any, Literal
 
 from mcp.types import ToolAnnotations
+from windows_mcp.desktop import virtual_pointer as vp
 from windows_mcp.desktop.utils import (
     as_bool as _as_bool,
     remove_private_use_chars,
@@ -336,6 +337,8 @@ def register(
         if loc and len(loc) != 2:
             raise ValueError("Location must be a list of exactly 2 integers [x, y]")
         desktop.scroll(loc, type, direction, wheel_times)
+        if vp.enabled():
+            return f"UIA scroll {direction} x{wheel_times} at virtual target."
         # The conditional used to cover the whole message, so a scroll at the
         # mouse position (loc=None) answered with an empty string.
         where = f"({loc[0]},{loc[1]})" if loc else "the current mouse position"
@@ -414,6 +417,8 @@ def register(
             )
         else:
             desktop.move(loc)
+            if vp.enabled():
+                return f"Virtual target ({x},{y}); system pointer unchanged, no hover."
             return f"Moved the mouse pointer to ({x},{y})."
 
     @mcp.tool(

@@ -39,6 +39,7 @@ from PIL import Image as PILImage
 
 from windows_mcp import uia
 from windows_mcp.desktop import control_overlay, recipes as recipe_store
+from windows_mcp.desktop import virtual_pointer as vp
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
 from windows_mcp.desktop.window_access import input_warning, request_pointer, session_request
@@ -210,6 +211,10 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     if clicks < 0 or clicks > 3:
         raise ValueError(f"clicks 必须在 0~3 之间: {clicks}")
     desktop._validate_screen_point(x, y)
+    if vp.enabled():
+        note = desktop.click((x, y), button, clicks)
+        _sleep_interruptible(wait_after)
+        return f"click({x},{y},{note})"
     if clicks == 0:
         owner.checkpoint_current()
         uia.SetCursorPos(x, y)
@@ -254,6 +259,15 @@ def _fast_scroll(
     st = (scroll_type or "vertical").strip().lower()
     dr = (direction or "down").strip().lower()
     n = max(1, min(30, int(wheel_times)))
+    if vp.enabled():
+        if loc:
+            desktop._validate_screen_point(*loc)
+        def checkpoint():
+            escape_guard.check()
+            owner.checkpoint_current()
+        vp.scroll(loc, st, dr, n, checkpoint)
+        owner.record_step_current()
+        return f"scroll({st},{dr}x{n})"
     if loc is not None:
         desktop._validate_screen_point(*loc)
         uia.SetCursorPos(*loc)
@@ -285,6 +299,10 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     if loc_raw is not None:
         x, y = _parse_point(loc_raw, "loc")
         desktop._validate_screen_point(x, y)
+        if vp.enabled():
+            desktop.type(loc=(x, y), text=text, clear=clear_all, press_enter=press_enter)
+            _sleep_interruptible(wait_after)
+            return f"paste(UIA,len={len(text)})"
         uia.AbsoluteMouseEvent(0, x, y)
         uia.Click(x, y, waitTime=0.04)
 
@@ -339,6 +357,8 @@ def _sleep_interruptible(seconds: float) -> None:
 
 def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
     """支持物理 Esc 急停的拖拽实现（补发真实 MOUSEEVENTF_MOVE，兼容 Win11 画图/WinUI）。"""
+    if vp.enabled():
+        raise vp.Unavailable("虚拟模式不支持拖拽")
     end_loc = _parse_point(step.get("loc"), "loc")
     from_raw = step.get("from_loc")
     from_loc = _parse_point(from_raw, "from_loc") if from_raw is not None else uia.GetCursorPos()
@@ -437,6 +457,8 @@ def _run_step(
 
     if op in {"click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
               "paste", "type", "shortcut", "scroll", "drag", "move"}:
+        if vp.enabled():
+            vp.check_buttons()
         fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
         bound = step.get("window") or cfg.get("default_window")
         dest = resolve_window_hwnd(bound)[0] if bound else fg
@@ -744,7 +766,7 @@ def _run_step(
         if "value" not in step:
             raise ValueError("set_value 操作缺少 'value' 字段。")
         val = "" if step["value"] is None else str(step["value"])
-        fallback_paste = _as_bool(step.get("fallback_paste", True), "fallback_paste")
+        fallback_paste = _as_bool(step.get("fallback_paste", True), "fallback_paste") and not vp.enabled()
         press_enter = _as_bool(step.get("press_enter", False), "press_enter")
         clear_on_paste = _as_bool(step.get("clear", True), "clear")
         exact = _as_bool(step.get("exact", False), "exact")
@@ -777,6 +799,8 @@ def _run_step(
                     return f"set_value(#{idx}): skipped(not cached/stale)"
                 raise RuntimeError(f"未找到有效缓存控件 [#{idx}]（rev={rev_val} 可能已过期），请先刷新 WindowState。")
             pt_x, pt_y = int(el["x"]), int(el["y"])
+            if vp.enabled():
+                vp.mark(pt_x, pt_y)
             hit = uia_action_by_point(pt_x, pt_y, action="set_value", value=val)
             if hit:
                 _safe_press_enter()
@@ -844,6 +868,8 @@ def _run_step(
         # 定位方式 3：按坐标 loc
         if loc_raw is not None:
             px, py = _parse_point(loc_raw, "loc")
+            if vp.enabled():
+                vp.mark(px, py)
             hit = uia_action_by_point(px, py, action="set_value", value=val)
             if hit:
                 _safe_press_enter()
@@ -970,8 +996,11 @@ def _run_step(
         loc = _parse_point(step.get("loc"), "loc")
         owner.checkpoint_current()
         desktop._validate_screen_point(*loc)
-        uia.SetCursorPos(*loc)
-        uia.AbsoluteMouseEvent(0, *loc)
+        if vp.enabled():
+            vp.mark(*loc)
+        else:
+            uia.SetCursorPos(*loc)
+            uia.AbsoluteMouseEvent(0, *loc)
         owner.record_step_current()
         if wait_after > 0:
             _sleep_interruptible(wait_after)
@@ -1285,6 +1314,8 @@ def register(mcp, *, get_desktop, get_analytics):
 
         privileged_ops = {"reviewed_pointer", "pointer_begin", "pointer_send", "pointer_end"}
         if any(s["op"] in privileged_ops for s in parsed_steps):
+            if vp.enabled():
+                raise vp.Unavailable("已禁用管理员物理指针操作")
             if (len(parsed_steps) != 1 or recipe or save_recipe or recipe_vars
                     or expect_window is not None or want_shot or want_state or save_path):
                 raise ValueError("管理员窗口操作仅支持独立、非配方请求。")
@@ -1342,7 +1373,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 failed_count += 1
                 msg = f"第 {idx} 步 ({step['op']}) 失败: {exc}"
                 done_summaries.append(f"{idx}. FAILED({step['op']}): {exc}")
-                if stop_flag:
+                if stop_flag or isinstance(exc, vp.Unavailable):
                     aborted_reason = msg
                     break
 

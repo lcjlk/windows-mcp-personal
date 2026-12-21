@@ -173,6 +173,12 @@ async def apply(mcp, text: Text) -> None:
             "窗口变化后刷新编号；遇 ESC_ABORT 或用户接管立即停手，不重试。"
             "启用控制协调时，结束或等用户前调用 ControlStatus(release=true)。破坏性操作须先确认。"
         )
+    from windows_mcp.desktop import virtual_pointer
+    if virtual_pointer.enabled():
+        mcp.instructions += (
+            " 虚拟指针模式只支持前台可见控件，Move 仅标记，不悬停。"
+            "优先用 UIA 和明确坐标，禁止拖拽、右键、连击。键盘和焦点仍共享，失焦即停。"
+        )
     for tool in await mcp.list_tools():
         if tool.name not in text.descriptions:
             continue

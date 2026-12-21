@@ -75,6 +75,18 @@ def main():
     hwnd = gui.CreateWindowEx(0x080800A8, "Static", "Windows MCP Personal · 进度",
                               0x80000000, x, y, 0, 0, 0, 0, 0, None)
     user.SetWindowDisplayAffinity(hwnd, 0x11)
+    marker = gui.CreateWindowEx(0x080800A8, "Static", "MCP 虚拟指针",
+                                0x80000000, 0, 0, 0, 0, 0, 0, 0, None)
+    user.SetWindowDisplayAffinity(marker, 0x11)
+    icon = Image.new("RGBA", (60, 64))
+    pen = ImageDraw.Draw(icon)
+    pen.polygon([(1, 1), (4, 47), (15, 36), (26, 58), (37, 52), (26, 31), (44, 30)],
+                fill="#12CCAC", outline="#113446", width=3)
+    pen.ellipse((35, 38, 58, 61), fill="#14202C", outline="#5DE3CD", width=2)
+    pen.text((47, 49), "AI", font=font(12, True), fill="white", anchor="mm")
+    icon = icon.resize((round(30 * scale), round(32 * scale)), Image.Resampling.LANCZOS)
+    pixels = premultiplied_bgra(icon, 1)
+    marker_until = 0
     events = queue.SimpleQueue()
 
     def read():
@@ -95,6 +107,12 @@ def main():
             event = events.get(timeout=0.07 if busy else 0.2)
             if event is None:
                 break
+            if event[0] == "pointer":
+                _, mx, my = event
+                _push_bitmap(marker, mx, my, *icon.size, pixels)
+                gui.SetWindowPos(marker, -1, mx, my, *icon.size, 0x0050)
+                marker_until = time.monotonic() + 1.6
+                continue
             ident, label, count, total, status = event
             if status == "running":
                 active[ident] = event
@@ -107,11 +125,16 @@ def main():
             if current and not active and time.monotonic() > hide_at:
                 gui.ShowWindow(hwnd, 0)
                 current = None
+        if marker_until and time.monotonic() > marker_until:
+            gui.ShowWindow(marker, 0)
+            marker_until = 0
         if current and (current != old or busy):
             image = render(scale, *current[1:])
             _push_bitmap(hwnd, x, y, *image.size, premultiplied_bgra(image, 1))
             if not old:
                 gui.SetWindowPos(hwnd, -1, x, y, *image.size, 0x0050)
+    if gui.IsWindow(marker):
+        gui.DestroyWindow(marker)
     if gui.IsWindow(hwnd):
         gui.DestroyWindow(hwnd)
 
