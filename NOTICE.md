@@ -2,7 +2,15 @@
 
 Derived from [MythrynOS/windows-mcp-custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df). Personal adds bounded window snapshots, current-permission defaults, an observation profile a local protocol check, compact responses, a desktop progress window, a UI Automation virtual pointer, bounded focus recovery, timeout minimization and delayed client return. The administrator helper is optional in this edition. The following attribution describes the parent distribution.
 
-# 来源与改动 / Attribution
+## Personal distribution and third-party notices
+
+Personal is an independent downstream distribution maintained by lcjlk. Its release and support are separate from CursorTouch and MythrynOS. The original MIT license is reproduced in [LICENSE.md](LICENSE.md).
+
+The UI Automation code in src/windows_mcp/uia includes adapted files from [Python-UIAutomation-for-Windows](https://github.com/yinkaisheng/Python-UIAutomation-for-Windows) by yinkaisheng and contributors, distributed under [Apache License 2.0](LICENSES/Apache-2.0.txt). The parent projects integrated and adapted the library. Personal modified core.py to block system mouse injection in virtual pointer mode. Existing source headers are retained.
+
+The notes below refer to the Custom parent project. Personal uses current permissions by default and only requests gsudo for the optional administrator profile.
+
+## 来源与改动 / Attribution
 
 Windows-MCP Custom 1.0.1 is an independently maintained derivative by [MythrynOS](https://github.com/MythrynOS).
 

@@ -46,10 +46,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/MythrynOS/windows-mcp-custom"
-Repository = "https://github.com/MythrynOS/windows-mcp-custom"
+Homepage = "https://github.com/lcjlk/windows-mcp-personal"
+Repository = "https://github.com/lcjlk/windows-mcp-personal"
 Upstream = "https://github.com/CursorTouch/Windows-MCP"
-Issues = "https://github.com/MythrynOS/windows-mcp-custom/issues"
+Issues = "https://github.com/lcjlk/windows-mcp-personal/issues"
 
 [project.scripts]
 windows-mcp = "windows_mcp.__main__:main"

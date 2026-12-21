@@ -2,6 +2,22 @@
 
 让支持 MCP 的 Windows 客户端查看窗口、识别中文控件，并按需执行桌面操作。个人发行版 **0.5.0**，基于 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 和 [Windows-MCP Custom](https://github.com/MythrynOS/windows-mcp-custom)。保留原作者及贡献者的 [MIT 许可](LICENSE.md) 和[来源记录](NOTICE.md)。
 
+## 作者与项目来源
+
+这是由 [lcjlk](https://github.com/lcjlk) 维护的非官方个人分支。感谢以下作者和贡献者。
+
+| 来源 | 作者或维护者 | 主要贡献 |
+| --- | --- | --- |
+| [Windows-MCP 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | **Jeomon George** 和上游贡献者 | Windows 桌面操作、控件树和 MCP 服务 |
+| [Windows-MCP Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | **[MythrynOS](https://github.com/MythrynOS)** 和增强版贡献者 | WindowState、Batch、本地 OCR、操作配方与多客户端配置 |
+| [Python-UIAutomation-for-Windows](https://github.com/yinkaisheng/Python-UIAutomation-for-Windows) | **yinkaisheng** 和贡献者 | 项目内随附的 UI Automation 组件 |
+
+个人版加入精简回执、桌面进度窗、虚拟指针、失焦恢复与延迟返回。本分支独立发布和维护。问题请提交到[本仓库](https://github.com/lcjlk/windows-mcp-personal/issues)。
+
+项目保留 [MIT 许可及版权声明](LICENSE.md)。随附的 UI Automation 组件适用 [Apache 2.0](LICENSES/Apache-2.0.txt)。详见[来源及修改记录](NOTICE.md)。本项目与文中提及的 AI 客户端厂商无官方关联。
+
+**使用提醒**　桌面服务可以读取窗口、截屏及操作真实应用。仅连接可信的本机客户端。建议先使用观察模式，避免将客户端配置、截图和日志提交到 GitHub。参见[安全说明](SECURITY.md)。
+
 ## 0.5.0 超时最小化和延迟返回
 
 使用虚拟指针时，建议把操作放入 Batch 并用 window 指定唯一的目标标题。MCP 在执行下一步前发现窗口失焦时暂停，顶部显示剩余时间。每 3 秒检查一次，单批累计最多等待 15 秒。等待在本机执行，不需要模型轮询。

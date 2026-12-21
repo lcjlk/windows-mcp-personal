@@ -1,15 +1,15 @@
 {
   "manifest_version": "0.4",
-  "name": "Windows-MCP Custom",
+  "name": "Windows MCP Personal",
   "version": "0.9.1",
   "description": "Independent Windows-MCP derivative with Batch and WindowState.",
-  "long_description": "Windows-MCP Custom by MythrynOS, based on Windows-MCP by Jeomon George (CursorTouch). See NOTICE.md and LICENSE.md.",
+  "long_description": "Independent derivative by lcjlk. Original Windows-MCP by Jeomon George. Custom enhancements by MythrynOS. See NOTICE.md.",
   "author": {
-    "name": "MythrynOS (custom edition), Jeomon George (upstream)",
-    "url": "https://github.com/MythrynOS/windows-mcp-custom"
+    "name": "lcjlk (Personal), MythrynOS (Custom), Jeomon George (original)",
+    "url": "https://github.com/lcjlk/windows-mcp-personal"
   },
-  "homepage": "https://github.com/MythrynOS/windows-mcp-custom",
-  "documentation": "https://github.com/MythrynOS/windows-mcp-custom/blob/custom/README.md",
+  "homepage": "https://github.com/lcjlk/windows-mcp-personal",
+  "documentation": "https://github.com/lcjlk/windows-mcp-personal/blob/main/README.md",
   "icon": "assets/logo.png",
   "screenshots": [
     "assets/screenshots/screenshot_1.png",

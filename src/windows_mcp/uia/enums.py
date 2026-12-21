@@ -1,6 +1,7 @@
 """
 uiautomation for Python 3.
 Author: yinkaisheng
+Adapted for Windows-MCP. See NOTICE.md and LICENSES/Apache-2.0.txt.
 Source: https://github.com/yinkaisheng/Python-UIAutomation-for-Windows
 
 This module is for UIAutomation on Windows(Windows XP with SP3, Windows Vista and Windows 7/8/8.1/10).
