@@ -1,6 +1,22 @@
 # Windows MCP Personal
 
-让支持 MCP 的 Windows 客户端查看窗口、识别中文控件，并按需执行桌面操作。个人发行版 **0.3.0**，基于 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 和 [Windows-MCP Custom](https://github.com/MythrynOS/windows-mcp-custom)。保留原作者及贡献者的 [MIT 许可](LICENSE.md) 和[来源记录](NOTICE.md)。
+让支持 MCP 的 Windows 客户端查看窗口、识别中文控件，并按需执行桌面操作。个人发行版 **0.4.0**，基于 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 和 [Windows-MCP Custom](https://github.com/MythrynOS/windows-mcp-custom)。保留原作者及贡献者的 [MIT 许可](LICENSE.md) 和[来源记录](NOTICE.md)。
+
+## 0.4.0 失焦恢复和返回客户端
+
+使用虚拟指针时，建议把操作放入 Batch 并用 window 指定唯一的目标标题。MCP 在执行下一步前发现窗口失焦时暂停，顶部显示剩余时间。每 3 秒检查一次，单批累计最多等待 15 秒。等待在本机执行，不需要模型轮询。
+
+- 最近 3 秒没有鼠标或键盘输入、鼠标键和常用修饰键均已松开时，才请求 Windows 恢复前台。Windows 的最后输入时间也可能受自动化按键影响。
+- 继续前核对原窗口句柄、进程、标题、位置和权限。关闭、最小化、歧义或窗口变化会停止。只继续尚未执行的步骤，不重放已经发出的输入。单个工具、步骤执行中途的失败及结果不明的操作不自动重试。
+- 按 Esc 或取消任务可以停止等待。超时返回 FOCUS_TIMEOUT，剩余动作不再执行，也不会稍后唤醒。
+- 默认在批次完成或超时后返回调用客户端。连续多个批次时，中间批次用 return_to_client=false，最后一批用默认值。MCP 无法读取聊天中的完整任务计划。
+- 如果你仍在操作或 Windows 拒绝切换，则只请求闪烁客户端任务栏按钮，返回 RETURN_NOTICE。未找到唯一客户端或窗口已变化时返回 RETURN_SKIPPED。不会通过移动鼠标、模拟 Alt 或切换浏览器标签页强制激活应用。
+
+### 客户端选择
+
+默认 WINDOWS_MCP_CLIENT 为 auto，优先查找启动 MCP 的父进程窗口，再参考客户端名称和开始时的前台窗口。可在本机配置中指定 chatgpt、codex、deepseek-harness、gemini、claude、cursor、vscode、antigravity 或 off。off 关闭返回功能。已开启 0.3.0 虚拟模式的用户更新源码并重连即可使用默认策略。
+
+导出器增加 chatgpt.mcp.json、deepseek-harness.mcp.json 和 gemini.mcp.json 三份本地 stdio 配置示例。仅供支持相应格式的本机宿主使用。浏览器或 PWA 只在可见窗口标题能匹配当前 AI 页面时识别。配置文件并不会为网页添加本地 MCP 支持。DSH 的 YAML 片段默认选择 DeepSeek Harness。
 
 ## 0.3.0 虚拟指针
 
@@ -58,7 +74,7 @@
 
 ## 三个版本有什么区别
 
-| 项目 | 原版 0.9.1 | Custom 1.0.1 | Personal 0.3.0 |
+| 项目 | 原版 0.9.1 | Custom 1.0.1 | Personal 0.4.0 |
 | --- | --- | --- | --- |
 | 核心工具 | 通用桌面、文件、进程和系统工具 | 增加 WindowState 和 Batch，支持窗口增量、本地 OCR、连续操作 | 保留 Custom 能力，提供观察和操作两套工具清单 |
 | 启动 | 原生 CLI 可筛选工具 | 默认请求管理员权限，可选普通模式 | 默认当前权限，管理员需明确指定 |

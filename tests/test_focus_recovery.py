@@ -1,0 +1,162 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from windows_mcp.desktop import ai_client as ai
+from windows_mcp.desktop import focus_recovery as focus
+from windows_mcp.tools import batch
+
+
+@pytest.fixture
+def world(monkeypatch):
+    w = SimpleNamespace(
+        now=0.0, fg=7, busy_until=0.0, moved=False, attempts=[], progress=[], cancelled=False
+    )
+
+    def sleep(n):
+        w.now += n
+
+    def activate(hwnd, deadline=None):
+        w.attempts.append((w.now, hwnd))
+        w.fg = hwnd
+        return True
+
+    monkeypatch.setattr(focus, "time", SimpleNamespace(monotonic=lambda: w.now, sleep=sleep))
+    monkeypatch.setattr(focus.gui, "GetForegroundWindow", lambda: w.fg)
+    monkeypatch.setattr(focus, "window_key", lambda h: ((h, 20, 30, 40, int(w.moved)), "demo"))
+    monkeypatch.setattr(focus, "input_warning", lambda h: "")
+    monkeypatch.setattr(focus, "idle", lambda: w.now >= w.busy_until)
+    monkeypatch.setattr(focus, "activate", activate)
+    monkeypatch.setattr(focus.activity, "waiting", w.progress.append)
+    monkeypatch.setattr(focus.activity, "cancelled", lambda: w.cancelled)
+    w.client = ai.Client(11, 50, 60.0, "chatgpt")
+    monkeypatch.setattr(ai, "locate", lambda hint: w.client)
+    monkeypatch.setattr(ai.Client, "read", lambda hwnd: w.client)
+    w.flash = Mock()
+    monkeypatch.setattr(focus.gui, "FlashWindow", w.flash)
+    w.guard = Mock()
+    w.guard.pressed.return_value = False
+    w.s = focus.Session(Mock(), w.guard)
+    w.s.pin(7)
+    w.fg = 8
+    return w
+
+
+def test_recover_then_return_once(world):
+    world.busy_until = 5
+    world.s.before(7, "click")
+    assert world.attempts == [(6, 7)]
+    assert "[RETURNED]" in world.s.finish("OK")
+    world.s.finish("OK")
+    assert world.attempts == [(6, 7), (6, 11)]
+
+
+def test_busy_timeout_flashes_only(world):
+    world.busy_until = 80
+    with pytest.raises(focus.StopFocus, match="FOCUS_TIMEOUT"):
+        world.s.before(7, "type")
+    assert world.now == pytest.approx(15)
+    assert world.progress == pytest.approx([15, 12, 9, 6, 3])
+    assert "[RETURN_NOTICE]" in world.s.finish("timeout")
+    world.flash.assert_called_once_with(11, True)
+    assert not world.attempts
+
+
+def test_absolute_budget_across_interruptions(world):
+    world.s.before(7, "wait")
+    world.busy_until = 40
+    world.fg = 9
+    with pytest.raises(focus.StopFocus):
+        world.s.before(7, "wait")
+    assert world.now == pytest.approx(15)
+
+
+def test_denied_activation_times_out_and_returns(world, monkeypatch):
+    old = focus.activate
+    monkeypatch.setattr(focus, "activate", lambda h, deadline=None: False if h == 7 else old(h))
+    with pytest.raises(focus.StopFocus, match="FOCUS_TIMEOUT"):
+        world.s.before(7, "click")
+    assert world.now == pytest.approx(15)
+    assert "[RETURNED]" in world.s.finish("timeout")
+    assert world.fg == 11
+
+
+def test_cancel_while_waiting(world, monkeypatch):
+    monkeypatch.setattr(focus.activity, "cancelled", lambda: world.now > 1)
+    with pytest.raises(focus.StopFocus, match="CANCELLED"):
+        world.s.before(7, "type")
+    assert world.now < 1.1 and not world.attempts
+
+
+def test_escape_while_waiting(world):
+    def check():
+        if world.now > 1:
+            raise batch.EscapeAbortedError("esc")
+
+    world.guard.check.side_effect = check
+    with pytest.raises(batch.EscapeAbortedError):
+        world.s.before(7, "click")
+    assert world.now < 1.1 and not world.attempts
+
+
+def test_moved_target_and_changed_client(world):
+    world.moved = True
+    with pytest.raises(focus.StopFocus, match="TARGET_CHANGED"):
+        world.s.before(7, "click")
+    world.client = None
+    assert "SKIPPED" in world.s.finish("OK")
+    assert not world.attempts
+
+
+def test_nested_resume_does_not_replay(world, monkeypatch):
+    calls = []
+
+    def run(desktop, owner, sub, **kwargs):
+        calls.append(sub["op"])
+        world.fg = 8
+        return "ok"
+
+    monkeypatch.setattr(batch, "_run_step", run)
+    monkeypatch.setattr(batch, "escape_guard", world.guard)
+    world.fg = 7
+    batch._run_nested_steps(
+        None, Mock(), [{"op": "click"}, {"op": "type"}], {"focus": world.s}, 0, "sub"
+    )
+    assert calls == ["click", "type"] and world.attempts == [(3, 7)]
+
+
+def test_intermediate_batch_does_not_switch(world):
+    s = focus.Session(Mock(), world.guard, False)
+    assert s.finish("OK") == "OK" and not world.attempts
+
+
+def test_client_selection_and_ambiguity():
+    host = ai.Client(1, 100, 1.0, "chatgpt")
+    second = ai.Client(2, 100, 1.0, "chatgpt")
+    harness = ai.Client(3, 101, 1.0, "deepseek")
+    gemini = ai.Client(4, 102, 1.0, "gemini")
+    pool = [host, harness, gemini]
+    assert ai.choose(pool, [100], "codex", 4, "auto") == host
+    assert ai.choose(pool, [100], "codex", 1, "deepseek-harness") == harness
+    assert ai.choose(pool, [], "gemini-cli", 0, "auto") == gemini
+    assert ai.choose(pool + [second], [100], "codex", 3, "auto") is None
+    assert ai.choose(pool, [], "unrelated", 0, "auto") is None
+    assert ai.choose(pool, [100], "codex", 1, "off") is None
+    assert ai.classify("msedge.exe", "Google Gemini - Microsoft Edge") == "gemini"
+    assert ai.classify("chrome.exe", "ChatGPT - Google Chrome") == "chatgpt"
+    assert ai.classify("notepad.exe", "ChatGPT") == ""
+    assert ai.classify("DeepSeek Harness.exe", "chat") == "deepseek"
+
+
+def test_last_input_and_held_buttons(monkeypatch):
+    monkeypatch.setattr(focus.win32api, "GetTickCount", lambda: 5000)
+    monkeypatch.setattr(focus.win32api, "GetLastInputInfo", lambda: 2001)
+    monkeypatch.setattr(focus.ctypes.windll.user32, "GetAsyncKeyState", lambda key: 0)
+    assert not focus.idle()
+    monkeypatch.setattr(focus.win32api, "GetLastInputInfo", lambda: 2000)
+    assert focus.idle()
+    monkeypatch.setattr(
+        focus.ctypes.windll.user32, "GetAsyncKeyState", lambda key: 0x8000 if key == 1 else 0
+    )
+    assert not focus.idle()

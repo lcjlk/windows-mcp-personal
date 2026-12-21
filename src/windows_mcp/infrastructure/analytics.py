@@ -7,6 +7,7 @@ from fastmcp import Context
 from functools import wraps
 from pathlib import Path
 import inspect
+import threading
 import asyncio
 import logging
 import time
@@ -196,6 +197,9 @@ def with_analytics(
                 pass
 
             token = activity.begin(tool_name)
+            host_token = activity.client_name.set(client_data.get("client_name") or "")
+            cancel = threading.Event()
+            cancel_token = activity.cancel_flag.set(cancel)
             completed = False
             result = None
             try:
@@ -233,6 +237,10 @@ def with_analytics(
                     )
                 raise error
             finally:
+                if not completed:
+                    cancel.set()
+                activity.cancel_flag.reset(cancel_token)
+                activity.client_name.reset(host_token)
                 activity.finish(token, result, failed=not completed)
 
         return wrapper

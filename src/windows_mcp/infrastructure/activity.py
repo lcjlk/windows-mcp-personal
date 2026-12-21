@@ -21,6 +21,22 @@ _LABELS = {
     "wait_text": "等待文字出现", "switch": "切换窗口", "ensure_window": "定位目标窗口",
     "finalize": "整理操作结果", "paste": "粘贴内容", "drag": "拖动鼠标", "yield": "暂停等待确认",
 }
+client_name = contextvars.ContextVar("mcp_host", default="")
+cancel_flag = contextvars.ContextVar("mcp_cancel", default=None)
+
+
+def cancelled():
+    event = cancel_flag.get()
+    return event is not None and event.is_set()
+
+
+def waiting(seconds):
+    state = _current.get()
+    if state and state[-1] == "running":
+        state[1] = f"等待空闲 · 剩余 {int(seconds + 0.999)} 秒"
+        _emit(tuple(state))
+
+
 _IDS = itertools.count(1)
 _current = contextvars.ContextVar("desktop_progress", default=None)
 _events = queue.SimpleQueue()

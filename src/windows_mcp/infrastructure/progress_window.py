@@ -37,6 +37,10 @@ def render(scale, label, completed, total, status):
     running = status == "running"
     color = "#5de3cd" if running else "#87edac" if status == "done" else "#ffbf75"
 
+    waiting = running and label.startswith("等待空闲")
+    if waiting:
+        color = "#ffbf75"
+
     def box(a, b, c, d, radius, fill):
         draw.rounded_rectangle(tuple(map(px, (a, b, c, d))), px(radius), fill)
 
@@ -46,7 +50,7 @@ def render(scale, label, completed, total, status):
     box(0, 0, 411, 77, 17, "#43515e")
     box(1, 1, 410, 76, 16, "#14202c")
     box(17, 16, 25, 24, 4, color)
-    text(34, 20, STATUS[status], 12, color, bold=True)
+    text(34, 20, "操作已暂停" if waiting else STATUS[status], 12, color, bold=True)
     text(394, 20, "MCP  /  PERSONAL", 10, "#9bafc3", "rm", True)
     text(17, 44, label, 16, "#f6f9fc", bold=True)
     if total:

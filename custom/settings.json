@@ -2,6 +2,7 @@
   "language": "zh-CN",
   "excludeTools": [],
   "env": {
+    "WINDOWS_MCP_CLIENT": "auto",
     "WINDOWS_MCP_POINTER": "virtual",
     "WINDOWS_MCP_COMPACT": "1",
     "WINDOWS_MCP_PROGRESS": "1",

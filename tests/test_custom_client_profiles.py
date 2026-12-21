@@ -44,6 +44,10 @@ def read_entry(root):
     codex = tomllib.loads((out / "codex.toml").read_text("utf8"))["mcp_servers"][key]
     for name, value in entry.items():
         assert vscode[name] == codex[name] == value
+    for client in ("gemini", "chatgpt", "deepseek-harness"):
+        custom = json.loads((out / f"{client}.mcp.json").read_text("utf8"))["mcpServers"][key]
+        assert custom == {**entry, "env": {**entry["env"], "WINDOWS_MCP_CLIENT": client}}
+    assert '"WINDOWS_MCP_CLIENT":"deepseek-harness"' in (out / "dsh.cordis.patch.yml").read_text("utf8")
     return entry
 
 

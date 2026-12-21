@@ -40,6 +40,7 @@ from PIL import Image as PILImage
 from windows_mcp import uia
 from windows_mcp.desktop import control_overlay, recipes as recipe_store
 from windows_mcp.desktop import virtual_pointer as vp
+from windows_mcp.desktop import focus_recovery as focus
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
 from windows_mcp.desktop.window_access import input_warning, request_pointer, session_request
@@ -417,6 +418,32 @@ def _resolve_step_scope(
     return eff_window, eff_hwnd, eff_region
 
 
+def _before_step(cfg, step, idx):
+    session = cfg.get("focus")
+    expected = cfg.get("expect_window")
+    if session:
+        session.checkpoint()
+    if step["op"] in ("switch", "ensure_window"):
+        return
+    if session:
+        patterns = _parse_expect_windows(expected)
+        if patterns:
+            found = find_matching_windows("|".join(patterns))
+            if len(found) != 1:
+                raise focus.StopFocus("[TARGET_CHANGED] 无法唯一确认原窗口。")
+            hwnd = found[0]["hwnd"]
+        elif session.target:
+            hwnd = session.target[0][0]
+        else:
+            hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            raise focus.StopFocus("[TARGET_CHANGED] 无可用前台窗口。")
+        session.before(hwnd, step["op"])
+    error = _check_expect_window(expected, idx)
+    if error:
+        raise focus.StopFocus(error)
+
+
 def _run_nested_steps(
     desktop: Any,
     owner: Any,
@@ -427,14 +454,10 @@ def _run_nested_steps(
 ) -> list[str]:
     """执行 if_text / while_not_text 内部的子步骤，全程受 Esc 急停与 expect_window 约束。"""
     results: list[str] = []
-    expect_window = ctx_cfg.get("expect_window")
     for s_idx, sub in enumerate(steps, start=1):
         escape_guard.check()
         owner.checkpoint_current()
-        if sub["op"] != "switch":
-            err = _check_expect_window(expect_window, s_idx)
-            if err:
-                raise RuntimeError(f"{label}: {err}")
+        _before_step(ctx_cfg, sub, s_idx)
         activity.nested(sub["op"])
         summary = _run_step(desktop, owner, sub, ctx_cfg=ctx_cfg, depth=depth + 1)
         results.append(summary)
@@ -498,6 +521,8 @@ def _run_step(
             cfg["default_window"] = cfg.get("default_window") or name
             if cfg.get("expect_window") is None:
                 cfg["expect_window"] = name
+            if cfg.get("focus"):
+                cfg["focus"].pin(target_hwnd)
             return f"ensure_window(switch:{target_title!r})"
         if not allow_launch:
             raise RuntimeError(f"ensure_window 未找到窗口 {name!r} (launch=False)。")
@@ -520,6 +545,8 @@ def _run_step(
                 if cfg.get("expect_window") is None:
                     cfg["expect_window"] = name
                 owner.record_step_current()
+                if cfg.get("focus"):
+                    cfg["focus"].pin(found[0]["hwnd"])
                 return f"ensure_window(launch:{found[0]['title']!r})"
             time.sleep(0.08)
         raise RuntimeError(f"ensure_window 启动 {name!r} 后在 {timeout:.1f}s 内未检测到窗口。")
@@ -1085,6 +1112,8 @@ def _run_step(
         owner.record_step_current()
         if wait_after > 0:
             _sleep_interruptible(wait_after)
+        if cfg.get("focus"):
+            cfg["focus"].pin(switch_hwnd)
         return f"switch({name})"
 
     raise ValueError(
@@ -1230,6 +1259,7 @@ def register(mcp, *, get_desktop, get_analytics):
         save_recipe: str | None = None,
         recipe_description: str | None = None,
         recipe_action: str | None = None,
+        return_to_client: bool | str = True,
         ctx: Context = None,
     ):
         # 轻量配方管理模式（list / get / delete）
@@ -1339,6 +1369,10 @@ def register(mcp, *, get_desktop, get_analytics):
             except Exception as exc:
                 return f"[REVIEW_FAILED] {exc}。检查现场，禁止自动重试。"
 
+        session = None
+        if vp.enabled():
+            session = focus.Session(owner, escape_guard, _as_bool(return_to_client, "return_to_client"))
+            ctx_cfg["focus"] = session
         successful = 0
         for idx, step in enumerate(parsed_steps, start=1):
             activity.step(step["op"], successful, len(parsed_steps))
@@ -1349,15 +1383,14 @@ def register(mcp, *, get_desktop, get_analytics):
                 esc_aborted = True
                 break
             owner.checkpoint_current()
-            if step["op"] not in ("switch", "ensure_window"):
-                err = _check_expect_window(ctx_cfg.get("expect_window"), idx)
-                if err:
-                    aborted_reason = err
-                    break
             try:
+                _before_step(ctx_cfg, step, idx)
                 summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
                 done_summaries.append(f"{idx}. {summary}")
                 successful += 1
+            except focus.StopFocus as exc:
+                aborted_reason = str(exc)
+                break
             except EscapeAbortedError as exc:
                 done_summaries.append(f"{idx}. ABORTED(esc)")
                 aborted_reason = str(exc)
@@ -1395,6 +1428,16 @@ def register(mcp, *, get_desktop, get_analytics):
             )
             detail = "\n".join(done_summaries)
             return f"{esc_header}\n{detail}" if detail else esc_header
+
+        if session and (session.expired or activity.cancelled()):
+            report = f"Batch 中止 ({successful}/{len(parsed_steps)} 步) {aborted_reason}"
+            report += ("\n" + "\n".join(done_summaries)) if done_summaries else ""
+            if ctx_cfg["collected"]:
+                report += "\n[Collected] " + json.dumps(ctx_cfg["collected"], ensure_ascii=False)
+            return session.finish(report) if session.expired else report
+
+        def finish(report):
+            return session.finish(report) if session and succeeded else report
 
         win_bind = ctx_cfg.get("default_window") or win_bind
         eff_expect_window = ctx_cfg.get("expect_window")
@@ -1491,7 +1534,7 @@ def register(mcp, *, get_desktop, get_analytics):
 
         if not want_shot and not save_path:
             header = _make_header(0.0)
-            return (f"{header}\n{detail}" if detail else header) + tail
+            return finish((f"{header}\n{detail}" if detail else header) + tail)
 
         # 若未显式传 region 但绑定了 window，自动抓取该窗口及同进程可见弹窗/菜单的合并矩形
         shot_region = parsed_region
@@ -1532,7 +1575,7 @@ def register(mcp, *, get_desktop, get_analytics):
 
             # 硬上限最终校验：超过预算且开启内联限额时，显式返回省略标志而非静默塞回超额图
             if hard_limit > 0 and len(encoded_bytes) > hard_limit:
-                return f"{report}\nImgOmitted(编码后 {len(encoded_bytes)}B 超过硬上限 {hard_limit}B，请缩小 region 后重试)"
+                return finish(f"{report}\nImgOmitted(编码后 {len(encoded_bytes)}B 超过硬上限 {hard_limit}B，请缩小 region 后重试)")
 
             desktop_state = capture_result["desktop_state"]
             origin_x, origin_y = _image_origin(desktop_state)
@@ -1550,7 +1593,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 + (f" Saved={saved_path}" if saved_path else "")
                 + f"\nFg={_foreground_title()!r}"
             )
-            return [report + meta, Image(data=encoded_bytes, format=out_fmt)]
+            return [finish(report + meta), Image(data=encoded_bytes, format=out_fmt)]
         except EscapeAbortedError as exc:
             return f"[ESC_ABORT] Batch 急停（截图阶段）: {exc}"
         except Exception as exc:
@@ -1558,4 +1601,4 @@ def register(mcp, *, get_desktop, get_analytics):
             t_shot = time.perf_counter() - shot_t0
             header = _make_header(t_shot)
             report = (f"{header}\n{detail}" if detail else header) + tail
-            return f"{report}\n后置截图失败: {exc}"
+            return finish(f"{report}\n后置截图失败: {exc}")

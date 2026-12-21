@@ -26,7 +26,7 @@ if (-not $AsEntry) {
 }
 
 # Do not serialize arbitrary local environment variables or secrets to snippets.
-$allowed = @('WINDOWS_MCP_POINTER','WINDOWS_MCP_COMPACT','WINDOWS_MCP_PROGRESS','ANONYMIZED_TELEMETRY','PYTHONUNBUFFERED','WINDOWS_MCP_DISABLE_FLASH',
+$allowed = @('WINDOWS_MCP_CLIENT','WINDOWS_MCP_POINTER','WINDOWS_MCP_COMPACT','WINDOWS_MCP_PROGRESS','ANONYMIZED_TELEMETRY','PYTHONUNBUFFERED','WINDOWS_MCP_DISABLE_FLASH',
     'WINDOWS_MCP_MERGE_WORD_NODES','WINDOWS_MCP_MAX_TREE_ELEMENTS',
     'WINDOWS_MCP_UIA_CONNECTION_TIMEOUT_MS','WINDOWS_MCP_UIA_TRANSACTION_TIMEOUT_MS',
     'WINDOWS_MCP_CONTROL','WINDOWS_MCP_SCREENSHOT_BACKEND')
@@ -77,6 +77,7 @@ foreach ($k in $envMap.Keys) { $toml += "$k = " + (ConvertTo-McpScalar $envMap[$
 $dshEnv = [ordered]@{}
 foreach ($key in $envMap.Keys) { $dshEnv[$key] = $envMap[$key] }
 $dshEnv['PYTHONUTF8'] = '1'
+if ($dshEnv['WINDOWS_MCP_CLIENT'] -eq 'auto') { $dshEnv['WINDOWS_MCP_CLIENT'] = 'deepseek-harness' }
 if (-not $AdminDesktop) {
     $tmp = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Windows-MCP-Personal\dsh-temp'
     $null = [IO.Directory]::CreateDirectory($tmp)
@@ -95,10 +96,17 @@ $files = [ordered]@{
     'codex.toml' = ($toml -join [Environment]::NewLine)
     'dsh.cordis.patch.yml' = ($yaml -join [Environment]::NewLine)
 }
+foreach ($client in @('gemini', 'chatgpt', 'deepseek-harness')) {
+    $profile = [ordered]@{}
+    foreach ($key in $envMap.Keys) { $profile[$key] = $envMap[$key] }
+    $profile['WINDOWS_MCP_CLIENT'] = $client
+    $serverEntry = [ordered]@{command=$command; args=$arguments; env=$profile}
+    $files["$client.mcp.json"] = ConvertTo-Json -InputObject @{mcpServers=@{'windows-mcp-personal'=$serverEntry}} -Depth 8
+}
 $null = New-Item -ItemType Directory -Path $dest -ErrorAction Stop
 foreach ($key in $files.Keys) {
     $bytes = [Text.Encoding]::UTF8.GetBytes($files[$key] + [Environment]::NewLine)
     $stream = [IO.File]::Open((Join-Path $dest $key),[IO.FileMode]::CreateNew)
     try { $stream.Write($bytes,0,$bytes.Length) } finally { $stream.Dispose() }
 }
-Write-Host "已导出 4 份本机片段。请仅合并所需的条目，保留原有配置。$dest"
+Write-Host "已导出 $($files.Count) 份本机片段。请仅合并所需的条目，保留原有配置。$dest"

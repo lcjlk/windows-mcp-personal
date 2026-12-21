@@ -177,7 +177,7 @@ async def apply(mcp, text: Text) -> None:
     if virtual_pointer.enabled():
         mcp.instructions += (
             " 虚拟指针模式只支持前台可见控件，Move 仅标记，不悬停。"
-            "优先用 UIA 和明确坐标，禁止拖拽、右键、连击。键盘和焦点仍共享，失焦即停。"
+            "优先用 UIA 和明确坐标，禁止拖拽、右键、连击。键盘和焦点仍共享。Batch 失焦每3秒检查，最多等15秒。中间批设 return_to_client=false，末批默认返回客户端。超时勿重放。"
         )
     for tool in await mcp.list_tools():
         if tool.name not in text.descriptions:
