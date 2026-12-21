@@ -46,6 +46,7 @@ from windows_mcp.desktop.screenshot_file import save_screenshot
 from windows_mcp.desktop.window_access import input_warning, request_pointer, session_request
 from windows_mcp.desktop.text_finder import (
     EscapeAbortedError,
+    click_target,
     escape_guard,
     find_all_text,
     find_ocr_lines,
@@ -202,7 +203,7 @@ def _check_expect_window(
     )
 
 
-def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
+def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float, *, target=None) -> str:
     """低延迟点击实现：保留边界校验、移动对齐与控制权检查，支持自定义 wait_after。"""
     x, y = _parse_point(step.get("loc"), "loc")
     button = str(step.get("button", "left")).lower()
@@ -213,7 +214,7 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
         raise ValueError(f"clicks 必须在 0~3 之间: {clicks}")
     desktop._validate_screen_point(x, y)
     if vp.enabled():
-        note = desktop.click((x, y), button, clicks)
+        note = desktop.click((x, y), button, clicks, target=target)
         _sleep_interruptible(wait_after)
         return f"click({x},{y},{note})"
     if clicks == 0:
@@ -659,13 +660,20 @@ def _run_step(
             raise RuntimeError(f"未找到有效缓存控件 [#{idx}]（rev={rev_val} 可能已过期），请先刷新 WindowState。")
         dx = int(step.get("dx", 0))
         dy = int(step.get("dy", 0))
+        point = (el["x"] + dx, el["y"] + dy)
+        if vp.enabled():
+            point = vp.locate_cached(el, dx, dy)
         click_step = {
-            "loc": [int(el["x"]) + dx, int(el["y"]) + dy],
+            "loc": list(point),
             "button": step.get("button", "left"),
             "clicks": step.get("clicks", 1),
         }
-        _fast_click(desktop, owner, click_step, wait_after)
-        return f"click_idx(#{idx} {el.get('name', '')!r}@{el['x']+dx},{el['y']+dy})"
+        _fast_click(desktop, owner, click_step, wait_after, target=el)
+        if activity.compact():
+            if point != (el["x"] + dx, el["y"] + dy):
+                return f"#{idx} 已重定位 {point}"
+            return f"click_idx(#{idx})"
+        return f"click_idx(#{idx} {el.get('name', '')!r}@{point[0]},{point[1]})"
 
     if op == "click_text":
         query = str(step.get("text", "")).strip()
@@ -673,7 +681,7 @@ def _run_step(
             raise ValueError("click_text 操作缺少 'text' 字段。")
         mode = str(step.get("mode", "auto"))
         exact = _as_bool(step.get("exact", False), "exact")
-        index = int(step.get("index", 0))
+        index = None if vp.enabled() and "index" not in step else int(step.get("index", 0))
         timeout = _parse_wait(step.get("timeout"), 2.0)
         optional = _as_bool(step.get("optional", False), "optional")
         _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
@@ -697,7 +705,7 @@ def _run_step(
             "button": step.get("button", "left"),
             "clicks": step.get("clicks", 1),
         }
-        _fast_click(desktop, owner, click_step, wait_after)
+        _fast_click(desktop, owner, click_step, wait_after, target=click_target(hit))
         return f"click_text({query!r}@{hit['x']+dx},{hit['y']+dy},{hit['source']})"
 
     if op == "invoke_text":
@@ -705,7 +713,7 @@ def _run_step(
         if not query:
             raise ValueError("invoke_text 操作缺少 'text' 字段。")
         exact = _as_bool(step.get("exact", False), "exact")
-        index = int(step.get("index", 0))
+        index = None if vp.enabled() and "index" not in step else int(step.get("index", 0))
         fallback_click = _as_bool(step.get("fallback_click", True), "fallback_click")
         optional = _as_bool(step.get("optional", False), "optional")
         mode = str(step.get("mode", "auto"))
@@ -741,6 +749,7 @@ def _run_step(
                         "clicks": step.get("clicks", 1),
                     },
                     wait_after,
+                    target=click_target(fhit),
                 )
                 return f"invoke_text({query!r}->click@{fhit['x']+dx},{fhit['y']+dy},{fhit['source']})"
         if optional:
@@ -827,6 +836,7 @@ def _run_step(
                 raise RuntimeError(f"未找到有效缓存控件 [#{idx}]（rev={rev_val} 可能已过期），请先刷新 WindowState。")
             pt_x, pt_y = int(el["x"]), int(el["y"])
             if vp.enabled():
+                pt_x, pt_y = vp.locate_cached(el)
                 vp.mark(pt_x, pt_y)
             hit = uia_action_by_point(pt_x, pt_y, action="set_value", value=val)
             if hit:
@@ -1220,9 +1230,10 @@ def _encode_image_bytes(
 
 def _brief_details(steps, summaries):
     # Only omit acknowledgments that repeat caller-supplied inputs.
-    simple = {"click", "move", "drag", "type", "paste", "scroll", "wait", "shortcut"}
+    simple = {"click", "move", "drag", "type", "paste", "scroll", "wait", "shortcut", "click_idx"}
     return [line for step, line in zip(steps, summaries, strict=True)
-            if step["op"] not in simple or "skipped" in line or "warning" in line.lower()]
+            if step["op"] not in simple or "skipped" in line or "warning" in line.lower()
+            or "已重定位" in line or ". FAILED(" in line or ". YIELD:" in line]
 
 
 def register(mcp, *, get_desktop, get_analytics):
@@ -1334,6 +1345,7 @@ def register(mcp, *, get_desktop, get_analytics):
         started = time.perf_counter()
         done_summaries: list[str] = []
         aborted_reason: str | None = None
+        failure_in_details = False
         yielded_reason: str | None = None
         failed_count = 0
         esc_aborted = False
@@ -1408,6 +1420,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 done_summaries.append(f"{idx}. FAILED({step['op']}): {exc}")
                 if stop_flag or isinstance(exc, vp.Unavailable):
                     aborted_reason = msg
+                    failure_in_details = True
                     break
 
         if not (aborted_reason or yielded_reason or esc_aborted):
@@ -1505,12 +1518,17 @@ def register(mcp, *, get_desktop, get_analytics):
                 pass
             t_state = time.perf_counter() - state_t0
 
-        brief = activity.compact() and succeeded
+        brief = activity.compact()
 
         def _make_header(t_shot: float = 0.0) -> str:
             if brief:
                 prefix = f"[Recipe={loaded_recipe_name}] " if loaded_recipe_name else ""
-                return f"{prefix}Batch 完成 {len(parsed_steps)}/{len(parsed_steps)}"
+                status = ("中止" if aborted_reason else "暂停" if yielded_reason
+                          else "部分失败" if failed_count else "完成")
+                reason = ""
+                if aborted_reason and not failure_in_details:
+                    reason = f" {aborted_reason}"
+                return f"{prefix}Batch {status} {successful}/{len(parsed_steps)}{reason}"
             t_total = time.perf_counter() - started
             timing = f"total={t_total:.2f}s (act={t_act:.2f}s"
             if t_state > 0:
@@ -1528,7 +1546,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 base = f"Batch 完成 ({len(done_summaries)}/{len(parsed_steps)} 步, {timing})"
             return (f"[Recipe={loaded_recipe_name}] " + base) if loaded_recipe_name else base
 
-        detail = "\n".join(_brief_details(parsed_steps, done_summaries)
+        detail = "\n".join(_brief_details(parsed_steps[:len(done_summaries)], done_summaries)
                            if brief else done_summaries)
         tail = recipe_saved_note + collected_block + state_block
 

@@ -25,6 +25,7 @@ from mcp.types import ToolAnnotations
 from PIL import ImageGrab
 
 from windows_mcp import uia
+from windows_mcp.desktop.virtual_pointer import runtime_key
 from windows_mcp.desktop.text_finder import escape_guard
 from windows_mcp.desktop.window_access import input_warning
 from windows_mcp.desktop.utils import as_bool as _as_bool
@@ -37,6 +38,10 @@ class _WindowSnapshot(NamedTuple):
     rev: int
     signatures: dict[str, str]
     elements: dict[int, dict[str, Any]]
+    next_index: int
+    title: str
+    region: list[int] | None
+    query: str
 
 
 _CACHE_LIMIT = 32
@@ -280,14 +285,9 @@ def _detect_patterns(ctrl: Any) -> tuple[list[str], dict[str, Any]]:
 
 def _stable_element_key(ctrl: Any, short_type: str, name: str, occur_counts: dict[str, int]) -> str:
     """构造与屏幕坐标解耦的控件身份 key（优先 RuntimeId，否则 类型+名称+同名出现序号）。"""
-    try:
-        get_rid = getattr(ctrl, "GetRuntimeId", None)
-        rid = get_rid() if callable(get_rid) else None
-        if rid:
-            rid_str = ".".join(str(x) for x in rid)
-            return f"rid:{rid_str}"
-    except Exception:
-        pass
+    rid = runtime_key(ctrl)
+    if rid:
+        return rid
     base = f"{short_type}|{name}"
     seq = occur_counts.get(base, 0)
     occur_counts[base] = seq + 1
@@ -381,6 +381,7 @@ def _extract_window_tree(
                 pat_str = f" [{','.join(patterns)}]" if patterns else ""
                 desc = f"[#{idx}] {short_type} {name!r} ({cx},{cy}){flag_str}{pat_str}"
                 elements[idx] = {
+                    "hwnd": hwnd,
                     "index": idx,
                     "type": short_type,
                     "name": name,
@@ -461,7 +462,11 @@ def _extract_settled_tree(
         return elements, sig_map, "", partial
     timeout = max(0.0, min(5.0, float(settle_timeout)))
     deadline = time.monotonic() + timeout
+    def positions():
+        return [(e["key"], e["x"], e["y"]) for e in elements.values()]
+
     prev_sig = sig_map
+    prev_positions = positions()
     status = "Timeout"
     while time.monotonic() < deadline:
         escape_guard.check()
@@ -470,11 +475,32 @@ def _extract_settled_tree(
             escape_guard.check()
             time.sleep(0.025)
         elements, sig_map, partial = _extract_window_tree(hwnd, max_nodes=max_nodes)
-        if sig_map == prev_sig:
+        current_positions = positions()
+        if sig_map == prev_sig and current_positions == prev_positions:
             status = "Empty" if not sig_map else "True"
             break
         prev_sig = sig_map
+        prev_positions = current_positions
     return elements, sig_map, status, partial
+
+
+def _number_elements(elements, previous):
+    """Keep a window's control numbers across insertions, reordering and removals."""
+    if previous is None:
+        return elements, max(elements, default=-1) + 1
+    indices = {el["key"]: i for i, el in previous.elements.items()}
+    numbered = {}
+    next_index = previous.next_index
+    for i, el in elements.items():
+        index = indices.get(el["key"])
+        if index is None or index in numbered:
+            index = next_index
+            next_index += 1
+        if index != i:
+            desc = el["desc"].replace(f"[#{i}]", f"[#{index}]", 1)
+            el = dict(el, index=index, desc=desc)
+        numbered[index] = el
+    return numbered, next_index
 
 
 def _rows(elements, prefix=""):
@@ -507,6 +533,7 @@ def capture_window_state_text(
     wait_settled: bool = False,
     settle_timeout: float = 1.5,
     update_cache: bool = True,
+    query: str | None = None,
 ) -> tuple[str, int, list[int] | None]:
     """抓取目标窗口精简 UIA 树；update_cache=True 时才更新交付给模型的基线与 rev。"""
     global _LAST_HWND, _REV_SEQ
@@ -518,38 +545,67 @@ def capture_window_state_text(
     elements, sig_map, settle_status, partial = _extract_settled_tree(
         hwnd, max_nodes=clamped_max, wait_settled=wait_settled, settle_timeout=settle_timeout
     )
+    scope = (query or "").strip().casefold()
+    if scope:
+        elements = {i: e for i, e in elements.items() if scope in e["name"].casefold()}
+        sig_map = {e["key"]: sig_map[e["key"]] for e in elements.values()}
     with _CACHE_LOCK:
         previous = _CACHE.get(hwnd)
-        prev = previous.signatures if previous else None
+        elements, next_index = _number_elements(elements, previous)
+        prev = previous.signatures if previous and previous.query == scope else None
         rev = previous.rev if previous else 0
         if update_cache:
             _REV_SEQ += 1
             rev = _REV_SEQ
             _LAST_HWND = hwnd
-            _CACHE[hwnd] = _WindowSnapshot(rev, sig_map, elements)
+            _CACHE[hwnd] = _WindowSnapshot(rev, sig_map, elements, next_index, title, region, scope)
             _CACHE.move_to_end(hwnd)
             if len(_CACHE) > _CACHE_LIMIT:
                 _CACHE.popitem(last=False)
 
     lines: list[str] = []
+    brief = activity.compact()
+    repeat = (brief and diff and prev is not None and previous.title == title
+              and previous.region == region)
     partial_tag = " partial=True" if partial else ""
+    if scope:
+        partial_tag += " filtered"
     if diff and prev is not None:
         added = [e for e in elements.values() if e["key"] not in prev]
         changed = [
             e for e in elements.values() if e["key"] in prev and prev[e["key"]] != sig_map[e["key"]]
         ]
         removed_keys = [k for k in prev if k not in sig_map]
-        if not added and not changed and not removed_keys:
+        moved = [
+            el for i, el in elements.items()
+            if i in previous.elements and el["key"] in prev
+            and prev[el["key"]] == sig_map[el["key"]]
+            and (el.get("x"), el.get("y")) !=
+            (previous.elements[i].get("x"), previous.elements[i].get("y"))
+        ]
+        if not added and not changed and not removed_keys and not moved and repeat:
+            lines.append(f"hwnd={hwnd} rev={rev}{partial_tag} Diff=无变化")
+        elif not added and not changed and not removed_keys and not moved:
             lines.append(f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff=无变化 (共 {len(elements)} 项)")
         else:
             lines.append(
-                f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff: +{len(added)} ~{len(changed)} -{len(removed_keys)} (共 {len(elements)} 项)"
+                f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff: +{len(added)} ~{len(changed)+len(moved)} -{len(removed_keys)} (共 {len(elements)} 项)"
             )
             lines.extend(_rows(added[:80], "+ "))
             lines.extend(_rows(changed[:40], "~ "))
-            for rk in removed_keys[:25]:
-                label = rk.split("#")[0].replace("|", " ")
-                lines.append(f"- {label}")
+            if moved:
+                lines.append("位置 " + " ".join(
+                    f"#{e['index']}({e['x']},{e['y']})" for e in moved[:40]
+                ))
+                if len(moved) > 40:
+                    lines.append("位置未列全，按编号操作或 diff=false 刷新。")
+            if removed_keys:
+                removed = set(removed_keys[:25])
+                for i, e in previous.elements.items():
+                    if e["key"] in removed:
+                        lines.append(f"- #{i}" if brief else "- " + e["desc"])
+            if len(added) > 80 or len(changed) > 40 or len(removed_keys) > 25:
+                lines.append("增量未列全，按名称 query 或 diff=false 刷新。")
     else:
         lines.append(f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Full ({len(elements)} 项)")
         lines.extend(_rows(list(elements.values())[:120]))
@@ -559,7 +615,12 @@ def capture_window_state_text(
     warning = input_warning(hwnd)
     if warning:
         lines.append(warning)
-    lines.append(f"Elapsed={dt_ms:.0f}ms{settle_tag} Region={region}")
+    if brief:
+        lines[0] += settle_tag
+        if not repeat and region:
+            lines[0] += " Region=" + ",".join(map(str, region))
+    else:
+        lines.append(f"Elapsed={dt_ms:.0f}ms{settle_tag} Region={region}")
     return "\n".join(lines), hwnd, region
 
 
@@ -584,6 +645,7 @@ def register(mcp, *, get_desktop, get_analytics):
         wait_settled: bool | str = False,
         settle_timeout: float = 1.5,
         max_nodes: int = 240,
+        query: str = "",
         ctx: Context = None,
     ):
         global _LAST_HWND
@@ -599,6 +661,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 max_nodes=max_nodes,
                 wait_settled=use_settle,
                 settle_timeout=settle_timeout,
+                query=query,
             )
         else:
             t0 = time.perf_counter()

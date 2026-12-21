@@ -2,7 +2,9 @@
 
 [简体中文](#zh) · [English](#en) · [Download ZIP](https://github.com/lcjlk/windows-mcp-personal/releases/latest/download/Windows-MCP-Personal.zip) · [Releases](https://github.com/lcjlk/windows-mcp-personal/releases/latest) · [CI](https://github.com/lcjlk/windows-mcp-personal/actions/workflows/release.yml)
 
-**v0.6.0 四模型共存版 · Four-Client Coexistence Edition**
+**v0.7.0 · 精简回执、精准点击、自动返回**
+
+**Compact replies, precise clicks and automatic return**
 
 Codex · DeepSeek Harness · VS Code · Antigravity
 
@@ -14,7 +16,23 @@ Windows x64 · Local MCP over stdio
 
 让 AI 在 Windows 上查看控件、填写表单、操作应用。**默认不移动你的鼠标**，屏幕顶部显示当前动作和批次进度。切到别的窗口时，绑定目标的批次会在下一步前暂停。精简回执默认开启。
 
-[版本对比](#compare-zh) · [安装](#install-zh) · [接入客户端](#clients-zh) · [实测与排错](#test-zh) · [署名与许可](#credits)
+[本次更新](#new-zh) · [版本对比](#compare-zh) · [安装](#install-zh) · [接入客户端](#clients-zh) · [实测与排错](#test-zh) · [署名与许可](#credits)
+
+<a id="new-zh"></a>
+
+### v0.7.0 更新与实测
+
+单个客户端即可使用以下功能。多个客户端共用安装时，仍按顺序操作桌面。升级后重启各客户端的 MCP 服务，在新会话中检查 `WindowState` 是否提供可选参数 `query`。
+
+| 改进 | 如何使用 | 本机实测 |
+| --- | --- | --- |
+| **减少 Token 消耗** | 默认精简工具说明和成功回执。已知控件名称时用 `WindowState(query="Grid")` 筛选，连续操作合并为 `Batch`。 | 同一 Excel 窗口，返回 67 项用 1,164 Token，只返回 Grid 用 55，再读无变化用 15。 |
+| **提高点击准确度** | 优先用最新的控件编号和 `rev` 执行 `click_idx`。虚拟指针在原窗口内重新核对移动过的控件。无法确认身份时停止，文字重名时可指定匹配序号。 | Excel 在工作表缩放 100% 时，16 次网格坐标点击和 4 次按编号切换工作表均命中。另测原生按钮互换位置后仍点中原目标，未指定序号的同名按钮均未触发。 |
+| **任务结束自动返回** | 最后一批保留默认返回。若仍设为 `return_to_client=false`，本机在桌面工具静默 8 秒且键鼠已空闲 3 秒后尝试返回原客户端，无需模型轮询。 | Codex 操作 Excel 后正常返回两次。另一次关闭主动返回，最后一次读窗口后 8.09 秒切回原 ChatGPT 窗口。 |
+
+**点击提示**　`click_idx` 的编号来自窗口中的 `#` 标记，文字匹配的 `index` 从 0 开始，两个编号不能混用。筛选无结果时去掉 `query`，用 `diff=false` 刷新。若应用未公开控件，可用局部截图定位。上述点击记录仅覆盖测试布局。
+
+**返回提示**　静默时间只能估计任务是否结束。较长的思考间隔也可能触发返回，详见[返回规则和环境变量](#return-zh)。
 
 ### 四模型共存版怎么用
 
@@ -32,7 +50,7 @@ Windows x64 · Local MCP over stdio
 
 下面比较的是本分支采用的两个固定版本。各项目独立编号，版本号不能跨项目比较。
 
-| 需求 | [原版 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | [增强版 Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | 个人版 Personal 0.6.0 |
+| 需求 | [原版 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | [增强版 Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | 个人版 Personal 0.7.0 |
 | --- | --- | --- | --- |
 | 看窗口、执行操作 | 桌面快照、键鼠、文件和系统工具 | 增加 `WindowState` 增量读取、本地 OCR、`Batch` 和操作配方 | 沿用增强版窗口和批处理能力，默认只开放选定桌面工具 |
 | 减少模型上下文 | 可筛选工具 | 按窗口返回差异，合并连续动作 | 再压缩重复控件和成功回执，保留定位、读取和错误信息，窗口缓存上限 32 个 |
@@ -41,7 +59,16 @@ Windows x64 · Local MCP over stdio
 | 多个 AI 同时发出操作 | 无 Personal 队列 | 无 Personal 队列 | 按到达顺序执行，整个 `Batch` 占一轮，进度窗显示等待数 |
 | 权限与配置 | 原生 CLI 选择工具 | 安装默认请求提权，可选普通模式，导出 4 种格式 | 默认当前权限，可先观察，导出 7 份片段，只做自检和导出，不写客户端 |
 
-**能省多少 token？** 用 `o200k_base` 测量同一简体中文示例，关闭和开启精简模式时，服务说明为 373 → 119，10 次等待的成功回执为 118 → 7，60 行模拟 Button 数据为 960 → 727。这些数字只统计指定文本，不含工具定义、图片或模型推理，不能直接推算整次任务费用。
+#### 工具回执能省多少 Token？
+
+在同一个 Windows 原生测试窗口里，对比本次回执优化前后的实际返回文本。以下数据和上方 Excel 回执均用 `o200k_base` 计数，仅涵盖工具返回的文本。请求、工具定义、图片、模型输出和推理另计，整次对话的用量与费用会因客户端和上下文而异。
+
+| 操作 | 优化前 | v0.7.0 | 降幅 |
+| --- | ---: | ---: | ---: |
+| 首次读取 8 个控件 | 161 | 153 | 5.0% |
+| 再读，窗口无变化 | 47 | 13 | 72.3% |
+| 一批成功点击 5 次 | 78 | 7 | 91.0% |
+| **三条回执合计** | **286** | **173** | **39.5%** |
 
 <a id="install-zh"></a>
 
@@ -178,10 +205,13 @@ ChatGPT 网页的远程 MCP 连接器无法直接运行本机 EXE。不要把桌
 | 无法点击或拖动 | 虚拟模式只支持部分前台控件的单击、滚动和填值。`Move` 仅标记位置。右键、中键、连击、真实悬停和拖动不可用。可尝试键盘导航。 |
 | 没有恢复或返回 | 单纯移动鼠标不一定失焦。切走窗口才会触发相应检查。Windows 可能拒绝激活，窗口不唯一或已变化时可能返回 `RETURN_SKIPPED`。 |
 
+<a id="return-zh"></a>
+
 **暂停和返回规则**　为 `Batch` 指定唯一的 `window`。失焦后每 3 秒检查一次，键鼠连续空闲 3 秒、相关按键已松开，并且窗口身份、标题、位置和权限仍匹配时才尝试继续。按 **Esc** 急停，收到 `ESC_ABORT` 后不要重试。物理鼠标仍可使用，但前台焦点、键盘和剪贴板由双方共享。
 
 - 同一批累计等待 15 秒会返回 `FOCUS_TIMEOUT`，放弃剩余步骤并尝试最小化原任务窗口。若仍有输入，`RETURN_PENDING` 表示仅等待空闲 3 秒后返回客户端，不会续做任务。按 Esc、手动返回、发起新操作或停止服务可取消等待。
-- 正常完成时默认尝试返回，用户仍忙时可能只闪烁任务栏。多批次任务可在中间批次传 `return_to_client=false`。等待由本机处理，无需模型轮询。
+- 正常完成时默认尝试返回。中间批次可设 `return_to_client=false`，暂留在目标窗口。虚拟指针模式下，最后一批仍为 false，或单独使用点击、输入、快捷键、滚动或移动工具时，本机在桌面工具静默 8 秒且键鼠已空闲 3 秒后尝试返回。读窗口、截图和等待会重新计时。两段时间可以重叠，等待无需模型轮询。
+- MCP 无法直接获知对话结束。若模型思考时间较长，可调大静默间隔。切到别的窗口、按 Esc、接管任务或原窗口失效会取消本次兜底。系统拒绝切换时可能只闪烁任务栏。失焦超时的延迟返回仍按上面的独立规则处理。
 
 ### 个性化与更新
 
@@ -193,6 +223,7 @@ ChatGPT 网页的远程 MCP 连接器无法直接运行本机 EXE。不要把桌
 | `WINDOWS_MCP_PROGRESS` | `1` 显示进度窗，`0` 同时隐藏指针标记，仍保留指针隔离 |
 | `WINDOWS_MCP_POINTER` | `virtual` 使用虚拟指针，仅在愿意共享真实鼠标时改为 `system` |
 | `WINDOWS_MCP_CLIENT` | 通用配置为 `auto`，可指定 `codex`、`chatgpt`、`deepseek-harness`、`gemini`、`claude`、`cursor`、`vscode`、`antigravity`，用 `off` 禁用返回 |
+| `WINDOWS_MCP_RETURN_AFTER` | 兜底静默间隔，默认 8 秒，范围 1–120 秒。设为 0 可关闭兜底，保留默认完成返回和失焦超时返回 |
 
 ---
 
@@ -202,7 +233,23 @@ ChatGPT 网页的远程 MCP 连接器无法直接运行本机 EXE。不要把桌
 
 Let an AI client inspect Windows controls, fill forms and operate apps. **The default profile leaves your physical pointer in place.** A click-through strip shows the current action and batch progress. If you switch away, a window-bound batch pauses before the next step. Compact replies are on by default.
 
-[Compare editions](#compare-en) · [Install](#install-en) · [Connect a client](#clients-en) · [Test and troubleshoot](#test-en) · [Credits](#credits)
+[What's new](#new-en) · [Compare editions](#compare-en) · [Install](#install-en) · [Connect a client](#clients-en) · [Test and troubleshoot](#test-en) · [Credits](#credits)
+
+<a id="new-en"></a>
+
+### What's new in v0.7.0
+
+All three features work with a single client. Clients sharing one installation still queue desktop actions. After upgrading, restart each client's MCP server and check that `WindowState` offers the optional `query` parameter in a new session.
+
+| Improvement | How to use it | Local test |
+| --- | --- | --- |
+| **Lower token usage** | Compact tool descriptions and success messages are on by default. Filter by control name with `WindowState(query="Grid")` and group related actions in a `Batch`. | Reading 67 items in Excel took 1,164 tokens. Filtering to Grid took 55. Reading the same unchanged selection took 15. |
+| **More accurate clicks** | Use the latest control number and `rev` with `click_idx`. The virtual pointer checks the identity of a moved control in the original window and stops if it cannot confirm the target. Specify a match index for duplicate labels. | At 100% worksheet zoom, all 16 coordinate clicks and 4 sheet tab clicks by ID reached the intended Excel targets. In a separate native window, swapping two buttons preserved the intended target. Neither duplicate was activated without a match index. |
+| **Automatic return** | Keep the default on the last batch. If it still has `return_to_client=false`, the server tries to return after 8 seconds without desktop calls and 3 seconds of input inactivity. No model polling is required. | Codex returned from Excel twice with the default settings. With immediate return disabled, the same ChatGPT window regained focus 8.09 seconds after the last window read. |
+
+**Choosing a target.** Use the window's `#` number with `click_idx`. A text match uses a separate zero-based `index`. If a filter returns nothing, remove `query` and refresh with `diff=false`. A cropped screenshot can help when the app does not expose a control. The click results apply only to the layouts tested.
+
+**When to return.** The server estimates task completion from inactivity. Long pauses while a model thinks may also trigger a return. See [focus rules and settings](#return-en).
 
 ### Using the Four-Client Coexistence Edition
 
@@ -220,7 +267,7 @@ The progress strip shows the active client and waiting count. `ControlStatus.des
 
 These are the exact revisions used by this fork. Each project numbers its releases independently.
 
-| Need | [Original 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | [Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | Personal 0.6.0 |
+| Need | [Original 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | [Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | Personal 0.7.0 |
 | --- | --- | --- | --- |
 | Inspect and act | Desktop snapshots, input, file and system tools | Adds incremental `WindowState`, local OCR, `Batch` and recipes | Keeps window and batch features with a smaller default desktop tool list |
 | Context usage | Select tools | Requests window changes and groups actions | Also condenses repeated controls and success messages, retains reads and errors, caches up to 32 windows |
@@ -229,7 +276,16 @@ These are the exact revisions used by this fork. Each project numbers its releas
 | Concurrent AI requests | No Personal queue | No Personal queue | FIFO input, one turn per `Batch`, waiting count on the progress strip |
 | Setup | Native CLI tool selection | Requests elevation by default, supports standard privileges and four export formats | Runs at current privileges, offers observation mode and a local self-test, exports seven snippets without editing clients |
 
-**What does compact mode save?** With `o200k_base` on the same Chinese samples, server instructions went from 373 to 119 tokens, a receipt for ten waits from 118 to 7, and 60 simulated Button rows from 960 to 727. These text counts exclude tool schemas, images and reasoning. They do not predict total task cost.
+#### How many tokens did the tool replies save?
+
+We compared replies from the same native Windows test window before and after the reply changes. Both this comparison and the Excel counts above use `o200k_base` for returned text only. Requests, tool definitions, images, model output and reasoning are excluded. Total conversation usage and cost depend on the client and context.
+
+| Operation | Before | v0.7.0 | Reduction |
+| --- | ---: | ---: | ---: |
+| Read 8 controls for the first time | 161 | 153 | 5.0% |
+| Read the same unchanged window | 47 | 13 | 72.3% |
+| Run 5 successful clicks in one batch | 78 | 7 | 91.0% |
+| **Three replies in total** | **286** | **173** | **39.5%** |
 
 <a id="install-en"></a>
 
@@ -365,10 +421,13 @@ ChatGPT's remote web connector cannot launch a local EXE directly. Keep this des
 | Clicks or drags fail | Virtual mode supports single clicks, scrolling and value entry on compatible foreground controls. `Move` only marks a location. Right, middle and repeated clicks, real hover and drag are unavailable. Try keyboard navigation. Drag is not supported on XAML shell surfaces such as Start menu tiles. |
 | No resume or return | Moving the mouse alone may leave focus unchanged. Windows can deny activation. An ambiguous or changed client can yield `RETURN_SKIPPED`. |
 
+<a id="return-en"></a>
+
 **Focus and return** — Set `window` to a unique target in `Batch`. After focus loss the service checks every 3 seconds. It attempts to resume pending steps only after 3 idle seconds, with relevant keys and buttons released and the same window identity, title, position and privileges. Press **Esc** to stop. Never retry `ESC_ABORT`. Both parties still share focus, keyboard and clipboard.
 
 - After 15 seconds of cumulative waiting per batch, `FOCUS_TIMEOUT` discards remaining steps and requests minimization of the original target when safe. If input continues, `RETURN_PENDING` waits for 3 idle seconds to return to the client only. Esc, manual return, a new operation or service shutdown cancels that wait.
-- On normal completion the service attempts to return by default. It may only flash the taskbar while you are busy. Set `return_to_client=false` for intermediate batches. Waiting happens locally without model polling.
+- Normal completion attempts to return immediately. Set `return_to_client=false` on intermediate batches to stay in the target window. In virtual pointer mode, a final batch with this flag or a standalone click, text entry, shortcut, scroll or move starts a local fallback. It waits for 8 seconds without desktop calls and at least 3 seconds of input inactivity. These intervals can overlap. Window reads, screenshots and waits reset the timer without model polling.
+- MCP cannot see when a conversation ends. Increase the delay for long pauses between calls. Switching windows, pressing Esc, cancellation or a changed target cancels the fallback. Windows may only flash the taskbar if activation is denied. The separate focus timeout rules above still apply.
 
 ### Preferences and upgrades
 
@@ -380,6 +439,7 @@ Edit string values in the client's server `env` and reconnect, or put overrides 
 | `WINDOWS_MCP_PROGRESS` | `1` shows progress, `0` hides both strip and marker while keeping pointer isolation |
 | `WINDOWS_MCP_POINTER` | `virtual` by default. Choose `system` only if willing to share your physical pointer |
 | `WINDOWS_MCP_CLIENT` | Generic exports use `auto`. Choose `codex`, `chatgpt`, `deepseek-harness`, `gemini`, `claude`, `cursor`, `vscode`, `antigravity` or use `off` to disable return |
+| `WINDOWS_MCP_RETURN_AFTER` | Fallback delay in seconds (1–120, default 8). Set 0 to disable the fallback while retaining normal completion and focus timeout returns |
 
 <a id="credits"></a>
 

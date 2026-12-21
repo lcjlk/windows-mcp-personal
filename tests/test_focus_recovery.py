@@ -140,6 +140,87 @@ def test_intermediate_batch_does_not_switch(world):
     assert s.finish("OK") == "OK" and not world.attempts
 
 
+@pytest.mark.parametrize("setting,delay", [("8", 8), ("0", 0), ("invalid", 8), ("500", 120)])
+def test_silent_fallback_armed_only_after_bound_success(world, monkeypatch, setting, delay):
+    monkeypatch.setenv("WINDOWS_MCP_RETURN_AFTER", setting)
+    later = Mock()
+    monkeypatch.setattr(focus, "defer_return", later)
+    world.fg = 7
+    task = focus.Session(Mock(), world.guard, False)
+    task.pin(7)
+    for _ in range(2):
+        assert task.finish("Batch 完成 1/1") == "Batch 完成 1/1"
+    if delay:
+        later.assert_called_once_with(world.client, target=task.target, delay=delay)
+    else:
+        later.assert_not_called()
+    assert not world.attempts
+
+
+@pytest.mark.parametrize("case", ["off", "other", "cancel", "escape", "newer", "missing"])
+def test_fallback_not_armed_when_unsafe(world, monkeypatch, case):
+    later = Mock()
+    monkeypatch.setattr(focus, "defer_return", later)
+    monkeypatch.setattr(focus.operation_queue, "superseded", lambda: case == "newer")
+    if case == "off":
+        monkeypatch.setenv("WINDOWS_MCP_CLIENT", "off")
+    if case == "missing":
+        world.client = None
+    world.fg = 8 if case == "other" else 7
+    world.cancelled = case == "cancel"
+    world.guard.pressed.return_value = case == "escape"
+    task = focus.Session(Mock(), world.guard, False)
+    task.pin(7)
+    task.finish("OK")
+    later.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["idle", "busy", "observe", "switch", "changed", "esc", "cancel"])
+def test_fallback_deadline_and_cancellation(world, monkeypatch, case):
+    world.fg = 7
+    stop = Mock()
+    stop.is_set.return_value = False
+    cancel = Mock()
+    cancel.is_set.side_effect = lambda: case == "cancel" and world.now >= 2
+    monkeypatch.setattr(focus, "_pending", stop)
+    monkeypatch.setattr(focus, "_last_read", 0)
+    monkeypatch.setattr(focus, "_readers", 0)
+    monkeypatch.setattr(focus.gui, "IsWindow", lambda h: True)
+    monkeypatch.setattr(focus.ctypes.windll.user32, "GetAsyncKeyState",
+                        lambda k: int(case == "esc" and world.now >= 2))
+    if case == "busy":
+        world.busy_until = 12
+
+    def wait(_):
+        world.now += 1
+        if case == "observe":
+            if world.now == 4:
+                focus.reading(True)
+            if world.now == 10:
+                focus.reading(False)
+        if case == "switch" and world.now == 4:
+            world.fg = 8
+        if case == "changed":
+            world.moved = True
+        return world.now > 22
+
+    stop.wait.side_effect = wait
+    focus._wait_for_client(world.client, stop, None, world.s.target, 8, cancel)
+    times = {"idle": 8, "observe": 18, "busy": 12}
+    assert world.attempts == ([(times[case], 11)] if case in times else [])
+    assert focus._pending is None
+
+
+def test_busy_final_batch_waits_locally(world, monkeypatch):
+    world.fg = 7
+    world.busy_until = 9
+    monkeypatch.setattr(world.s, "_settle", lambda: None)
+    later = Mock()
+    monkeypatch.setattr(focus, "defer_return", later)
+    assert "RETURN_NOTICE" in world.s.finish("OK")
+    later.assert_called_once_with(world.client, target=world.s.target, delay=0)
+
+
 def test_client_selection_and_ambiguity():
     host = ai.Client(1, 100, 1.0, "chatgpt")
     second = ai.Client(2, 100, 1.0, "chatgpt")

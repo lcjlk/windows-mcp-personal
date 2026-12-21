@@ -178,6 +178,44 @@ def test_apply_changes_what_a_client_sees(files) -> None:
     assert "Type" not in tools  # removed by the tool filter, and skipped
 
 
+def test_virtual_brief_catalog_keeps_tool_contracts(monkeypatch):
+    mcp = FastMCP("windows-mcp", instructions=cli.instructions)
+    register_all(mcp, get_desktop=lambda: None, get_analytics=lambda: None)
+    names = set("Batch Click ControlStatus DisplayInventory Move Screenshot Scroll "
+                "Shortcut Snapshot Type Wait WaitFor WindowState".split())
+    cli._apply_tool_filter(mcp, sorted(names - {"ControlStatus"}), [])
+
+    async def catalog(language_tag, compact, pointer):
+        monkeypatch.setenv("WINDOWS_MCP_COMPACT", compact)
+        monkeypatch.setenv("WINDOWS_MCP_POINTER", pointer)
+        await language.apply(mcp, language.text_for(language_tag))
+        async with Client(mcp) as client:
+            tools = await client.list_tools()
+            return client.instructions, {
+                t.name: (t.description, copy.deepcopy(t.input_schema), t.output_schema)
+                for t in tools
+            }
+
+    async def check():
+        _, full = await catalog("zh-CN", "0", "virtual")
+        instructions, brief = await catalog("zh-CN", "1", "virtual")
+        assert set(full) == set(brief) == names
+        assert all(full[k][1:] == brief[k][1:] for k in names)
+        assert sum(len(v[0]) for v in brief.values()) < sum(len(v[0]) for v in full.values()) / 2
+        for word in ("ESC_ABORT", "用户接管", "release=true", "破坏性", "超时勿重放"):
+            assert word in instructions
+        assert "desktop_queue" in brief["ControlStatus"][0]
+        assert "左,上,右,下" in brief["Screenshot"][0]
+        assert "shortcut" in brief["Batch"][0] and "授权" in brief["Batch"][0]
+        assert (await catalog("zh-SG", "1", "virtual"))[1] == brief
+        assert (await catalog("zh-CN", "1", "system"))[1] == full
+        assert (await catalog("zh-CN", "0", "virtual"))[1] == full
+        tw = (await catalog("zh-TW", "1", "virtual"))[1]
+        assert tw["Click"][0] == language.text_for("zh-TW").descriptions["Click"]
+
+    asyncio.run(check())
+
+
 def test_shipped_language_files_are_well_formed() -> None:
     en = english()["tools"]
     folder = resources.files("windows_mcp.language")

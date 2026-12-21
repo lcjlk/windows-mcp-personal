@@ -1,6 +1,8 @@
-# Windows MCP Personal 0.5.0
+# Windows MCP Personal
 
-Derived from [MythrynOS/windows-mcp-custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df). Personal adds bounded window snapshots, current-permission defaults, an observation profile a local protocol check, compact responses, a desktop progress window, a UI Automation virtual pointer, bounded focus recovery, timeout minimization and delayed client return. The administrator helper is optional in this edition. The following attribution describes the parent distribution.
+Derived from [MythrynOS/windows-mcp-custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df). Personal adds bounded window snapshots, current-permission defaults, an observation profile, a local protocol check, compact responses, a desktop progress window, a UI Automation virtual pointer, bounded focus recovery, timeout minimization and delayed client return. The administrator helper is optional in this edition. The following attribution describes the parent distribution.
+
+Personal 0.6.0 added a shared desktop input queue across local clients. Personal 0.7.0 adds control name filtering, shorter tool replies, target identity checks for virtual clicks and a local inactivity timer for returning to the original client.
 
 ## Personal distribution and third-party notices
 

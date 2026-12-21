@@ -107,6 +107,28 @@ jobs:
             echo 'Restart each MCP server after upgrading. Check that `ControlStatus` reports `desktop_queue.policy` as `fifo` in every client. Older processes do not participate.' >> notes.md
             echo >> notes.md
             echo "[中文安装与接入](https://github.com/$GH_REPO/blob/$tag/README.md#zh) · [English setup](https://github.com/$GH_REPO/blob/$tag/README.md#en)" >> notes.md
+          elif [[ "$tag" == v0.7.0 ]]; then
+            title="$title · 精简回执、精准点击、自动返回"
+            cat >> notes.md <<'NOTES'
+
+          ## 中文
+
+          - **Token 优化**　用 `WindowState(query="Grid")` 按名称筛选。原生窗口测试中，三条工具回执合计从 286 降至 173 Token，减少 39.5%。仅统计返回文本，整次对话用量另计。
+          - **点击准确度**　虚拟指针重新核对移动后的控件，遇同名目标要求明确选择。Excel 在 100% 工作表缩放下，16 次单元格点击和 4 次工作表切换均命中。
+          - **自动返回**　末批默认尝试返回。即使末批仍为 `return_to_client=false`，桌面工具静默 8 秒且键鼠空闲 3 秒后也会尝试返回原客户端。计时在本机完成，无需模型轮询。
+
+          升级后重启各客户端的 MCP 服务。长时间思考可能触发返回，可调大 `WINDOWS_MCP_RETURN_AFTER` 或设为 0 关闭兜底。
+
+          ## English
+
+          - **Lower token usage.** Filter controls by name with `WindowState(query="Grid")`. Three replies in a native window test dropped from 286 to 173 tokens (39.5%). This measures tool reply text only. Total conversation usage varies.
+          - **Click accuracy.** The virtual pointer verifies moved controls and asks for a specific target when labels match equally. In Excel at 100% worksheet zoom, all 16 cell clicks and 4 sheet switches reached the intended targets.
+          - **Automatic return.** The final batch attempts to return by default. Even with `return_to_client=false`, a local fallback tries after 8 seconds without desktop calls and 3 seconds of input inactivity. No model polling is needed.
+
+          Restart each client's MCP server after upgrading. Long pauses can trigger the fallback. Increase `WINDOWS_MCP_RETURN_AFTER` or set it to 0 to disable the fallback.
+
+          NOTES
+            echo "[中文说明](https://github.com/$GH_REPO/blob/$tag/README.md#new-zh) · [English guide](https://github.com/$GH_REPO/blob/$tag/README.md#new-en)" >> notes.md
           fi
           gh release create "$tag" Windows-MCP-Personal.zip SHA256SUMS.txt --verify-tag --target "$GITHUB_SHA" --draft --title "$title" --notes-file notes.md --generate-notes
           gh release edit "$tag" --draft=false

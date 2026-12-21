@@ -14,6 +14,16 @@ from windows_mcp.infrastructure import activity
 
 INTERVAL = 3
 LIMIT = 15
+READS = frozenset({"WindowState-Tool", "State-Tool", "Screenshot-Tool",
+                   "Wait-Tool", "WaitFor-Tool", "DisplayInventory-Tool"})
+STANDALONE = frozenset({"Click-Tool", "Type-Tool", "Shortcut-Tool", "Scroll-Tool", "Move-Tool"})
+
+
+def return_after():
+    try:
+        return max(0, min(120, int(os.getenv("WINDOWS_MCP_RETURN_AFTER", "8"))))
+    except ValueError:
+        return 8
 
 
 class StopFocus(RuntimeError):
@@ -65,6 +75,17 @@ def window_key(hwnd):
 
 _pending_lock = threading.Lock()
 _pending = None
+_readers = 0
+_last_read = 0.0
+
+
+def reading(start):
+    """A read or wait is still part of the desktop task. Status probes are not."""
+    global _readers, _last_read
+    with _pending_lock:
+        _readers += 1 if start else -1
+        if not start:
+            _last_read = time.monotonic()
 
 
 def cancel_pending():
@@ -75,30 +96,58 @@ def cancel_pending():
             _pending = None
 
 
-def _wait_for_client(client, stop, order=None):
+def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=None):
     """No task, tool arguments or replay callback are retained."""
     global _pending
+    started = time.monotonic()
+
+    def ready():
+        return not _readers and time.monotonic() >= max(started, _last_read) + delay
+
+    def still_valid():
+        if stop.is_set() or (cancelled is not None and cancelled.is_set()):
+            return False
+        if target is None:
+            return True
+        hwnd = target[0][0]
+        return gui.GetForegroundWindow() == hwnd and window_key(hwnd) == target and not input_warning(hwnd)
+
     try:
         while not stop.wait(0.15):
             if order is not None and operation_queue.shared().superseded(order):
                 return
             if ctypes.windll.user32.GetAsyncKeyState(27) & 0x8001:
                 return
-            if gui.GetForegroundWindow() == client.hwnd or not gui.IsWindow(client.hwnd):
+            fg = gui.GetForegroundWindow()
+            if fg == client.hwnd or not gui.IsWindow(client.hwnd):
                 return
+            if cancelled is not None and cancelled.is_set():
+                return
+            if target is not None:
+                if fg != target[0][0]:
+                    return
+                with _pending_lock:
+                    if not ready():
+                        continue
+                # Avoid a surprise switch long after the last interaction.
+                if time.monotonic() > max(started, _last_read) + delay + 120:
+                    return
             if not idle():
                 continue
             if ai_client.Client.read(client.hwnd) != client:
                 return
             with _pending_lock:
-                if stop.is_set() or _pending is not stop:
+                if _pending is not stop or not still_valid():
                     return
+                if target is not None and not ready():
+                    continue
                 if not idle():
                     continue
                 if order is not None:
                     # Do not steal focus from another client's newer operation.
                     with operation_queue.shared().turn(expected=order):
-                        if idle() and ai_client.Client.read(client.hwnd) == client:
+                        if (idle() and ai_client.Client.read(client.hwnd) == client
+                                and still_valid() and not operation_queue.superseded()):
                             if not activate(client.hwnd) and idle():
                                 gui.FlashWindow(client.hwnd, True)
                     return
@@ -116,7 +165,7 @@ def _wait_for_client(client, stop, order=None):
                 _pending = None
 
 
-def defer_return(client):
+def defer_return(client, *, target=None, delay=0):
     global _pending
     stop = threading.Event()
     with _pending_lock:
@@ -124,8 +173,26 @@ def defer_return(client):
             _pending.set()
         _pending = stop
     threading.Thread(
-        target=_wait_for_client, args=(client, stop, operation_queue.ticket()), daemon=True, name="MCP delayed return"
+        target=_wait_for_client,
+        args=(client, stop, operation_queue.ticket(), target, delay, activity.cancel_flag.get()),
+        daemon=True, name="MCP delayed return"
     ).start()
+
+
+def arm_fallback(client, target, delay):
+    """Only the still-visible, original task may yield to the identified host."""
+    if not client or not target or operation_queue.superseded() or activity.cancelled():
+        return
+    hwnd = target[0][0]
+    if hwnd == client.hwnd or gui.GetForegroundWindow() != hwnd:
+        return
+    try:
+        current = window_key(hwnd)
+        # A successful save can legitimately have changed the title.
+        if current[0][:4] == target[0][:4]:
+            defer_return(client, target=current, delay=delay)
+    except (StopFocus, OSError, gui.error):
+        return
 
 
 def minimize_task(target, client):
@@ -258,6 +325,8 @@ class Session:
             if not self.return_enabled:
                 return report
         elif not self.should_return:
+            if self.return_enabled and (delay := return_after()):
+                arm_fallback(self.client, self.target, delay)
             return report
         if operation_queue.superseded():
             return report + "\n[RETURN_SKIPPED] 已有其他桌面操作排队。"
@@ -277,6 +346,8 @@ class Session:
             if self.expired and not idle():
                 defer_return(c)
                 return report + f"\n[RETURN_PENDING] {c.tag}"
+            if not self.expired and not idle() and return_after():
+                arm_fallback(c, self.target, 0)
             gui.FlashWindow(c.hwnd, True)
             return report + f"\n[RETURN_NOTICE] {c.tag} 用户忙或系统限制，未抢焦点。"
         except Exception:

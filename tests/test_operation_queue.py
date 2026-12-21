@@ -68,6 +68,20 @@ def test_delayed_return_only_once(queue):
         pytest.fail()
 
 
+def test_single_click_arms_fallback_without_changing_receipt(queue, monkeypatch):
+    from windows_mcp.desktop import focus_recovery as focus
+
+    monkeypatch.setenv("WINDOWS_MCP_POINTER", "virtual")
+    monkeypatch.setattr(q, "_target", lambda *args: "target")
+    monkeypatch.setattr(focus.ai_client, "locate", lambda hint: "client")
+    calls = []
+    monkeypatch.setattr(focus, "arm_fallback", lambda *args: calls.append(args))
+    assert q.run("Click-Tool", lambda: "clicked") == "clicked"
+    assert calls == [("client", "target", 8)]
+    q.run("Click-Tool", lambda: "[ESC_ABORT]")
+    assert len(calls) == 1
+
+
 def test_expired_ticket_does_not_run(queue):
     with queue.turn():
         with pytest.raises(q.QueueError, match="QUEUE_TIMEOUT"), queue.turn(timeout=0.05):

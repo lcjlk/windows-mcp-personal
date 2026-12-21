@@ -197,6 +197,7 @@ def with_analytics(
                 pass
 
             from windows_mcp.desktop import operation_queue
+            from windows_mcp.desktop import focus_recovery
             queued = operation_queue.enabled and tool_name in operation_queue.WRITES
             if not queued and tool_name in operation_queue.WRITES:
                 from windows_mcp.desktop.focus_recovery import cancel_pending
@@ -207,6 +208,9 @@ def with_analytics(
             cancel_token = activity.cancel_flag.set(cancel)
             completed = False
             result = None
+            observing = operation_queue.enabled and tool_name in focus_recovery.READS
+            if observing:
+                focus_recovery.reading(True)
             try:
                 if queued:
                     if inspect.iscoroutinefunction(func):
@@ -249,6 +253,10 @@ def with_analytics(
             finally:
                 if not completed:
                     cancel.set()
+                if observing:
+                    focus_recovery.reading(False)
+                    if not completed or (isinstance(result, str) and result.startswith("[ESC_ABORT]")):
+                        focus_recovery.cancel_pending()
                 activity.cancel_flag.reset(cancel_token)
                 activity.client_name.reset(host_token)
                 activity.finish(token, result, failed=not completed)

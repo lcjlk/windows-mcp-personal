@@ -973,7 +973,7 @@ class Desktop:
                 "target the dialog instead."
             )
 
-    def click(self, loc: tuple[int, int] | list[int], button: str = "left", clicks: int = 1) -> str:
+    def click(self, loc: tuple[int, int] | list[int], button: str = "left", clicks: int = 1, *, target=None) -> str:
         owner = get_controller()
         owner.checkpoint_current()
         if isinstance(loc, list):
@@ -983,7 +983,7 @@ class Desktop:
         self._validate_screen_point(x, y)
         if vp.enabled():
             self._refuse_if_blocked(x, y)
-            action = vp.click((x, y), button, clicks)
+            action = vp.click((x, y), button, clicks, target=target)
             owner.record_step_current()
             return f"UIA {action}"
         if clicks == 0:

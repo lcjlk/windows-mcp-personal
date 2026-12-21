@@ -28,6 +28,7 @@ from typing import Any
 from PIL import ImageGrab
 
 from windows_mcp import uia
+from windows_mcp.desktop import virtual_pointer as vp
 
 logger = logging.getLogger(__name__)
 
@@ -479,6 +480,8 @@ def _iter_uia_matches(
                                     "y": cy,
                                     "rect": [int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)],
                                     "source": "uia",
+                                    "hwnd": target_hwnd,
+                                    "key": vp.runtime_key(ctrl),
                                     "exact": norm == target,
                                     "ctrl": ctrl,
                                     "control_type": (ctrl.ControlTypeName or "").replace("Control", ""),
@@ -505,7 +508,7 @@ def _find_in_uia(
     """在前台或指定窗口 UIA 树中快速搜索匹配名称的控件（不对外暴露 COM 控件引用）。"""
     raw = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact, max_nodes=max_nodes)
     return [
-        {k: v for k, v in item.items() if k not in ("ctrl", "control_type")}
+        {k: v for k, v in item.items() if k != "ctrl"}
         for item in raw
     ]
 
@@ -591,6 +594,23 @@ def _invoke_uia_pattern(ctrl: Any, action: str, value: str | None = None) -> str
     return None
 
 
+def _unambiguous_index(matches, index):
+    """Explicit zero is a choice. An omitted index must not guess among peers."""
+    if index is not None:
+        return index
+    peers = [m for m in matches if m.get("exact") == matches[0].get("exact")]
+    if len(peers) > 1:
+        hint = " ".join(f"{i}@{m['x']},{m['y']}" for i, m in enumerate(peers[:5]))
+        raise vp.Unavailable(f"匹配 {len(peers)} 项，请指定 index 或缩小 region：{hint}")
+    return 0
+
+
+def click_target(hit):
+    if not vp.enabled() or hit.get("source") != "uia":
+        return None
+    return dict(hwnd=hit["hwnd"], key=hit["key"], type=hit["control_type"], name=hit["text"])
+
+
 def uia_action_by_text(
     query: str,
     *,
@@ -599,7 +619,7 @@ def uia_action_by_text(
     hwnd: int | None = None,
     region: list[int] | None = None,
     exact: bool = False,
-    index: int = 0,
+    index: int | None = 0,
     max_nodes: int = 260,
 ) -> dict[str, Any] | None:
     """按名称查找控件并优先执行原生 UIA Pattern 动作（waitTime=0，严格不跨同名控件重放）。
@@ -608,13 +628,16 @@ def uia_action_by_text(
     """
     escape_guard.check()
     matches = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact, max_nodes=max_nodes)
+    if matches:
+        index = _unambiguous_index(matches, index)
     if not matches or not (-len(matches) <= index < len(matches)):
         return None
 
     item = matches[index]
-    from windows_mcp.desktop import virtual_pointer
-    if virtual_pointer.enabled():
-        virtual_pointer.mark(item["x"], item["y"])
+    if vp.enabled():
+        vp.mark(item["x"], item["y"])
+        if action == "invoke":
+            return _virtual_invoke(item, len(matches))
     ctrl = item.get("ctrl")
     if ctrl is None:
         return None
@@ -641,6 +664,30 @@ def uia_action_by_text(
         except Exception:
             break
         if cur is None:
+            break
+    return None
+
+
+def _virtual_invoke(item, total):
+    """A failed dispatch may already have taken effect. Never issue it twice."""
+    point = item["x"], item["y"]
+    ctrl = vp.verified_hit(point, click_target(item))
+    for _ in range(3):
+        escape_guard.check()
+        for kind, method in (("Invoke", "Invoke"), ("SelectionItem", "Select")):
+            getter = getattr(ctrl, "Get" + kind + "Pattern", None)
+            pattern = getter() if getter else None
+            if pattern is None:
+                continue
+            vp.verified_hit(point, click_target(item))
+            if not getattr(pattern, method)(waitTime=0):
+                raise vp.Unavailable("操作未确认，勿重试")
+            return dict(ok=True, name=item["text"], x=point[0], y=point[1], rect=item["rect"],
+                        source="uia_" + method.lower(), control_type=item["control_type"], total_hits=total)
+        if ctrl.ControlTypeName not in ("TextControl", "ImageControl"):
+            break
+        ctrl = ctrl.GetParentControl()
+        if ctrl is None or not ctrl.IsEnabled:
             break
     return None
 
@@ -767,7 +814,7 @@ def find_text(
     region: list[int] | None = None,
     mode: str = "auto",
     exact: bool = False,
-    index: int = 0,
+    index: int | None = 0,
     timeout: float = 0.0,
 ) -> dict[str, Any] | None:
     """查找屏幕或指定区域内的文字并返回最佳匹配中心点。
@@ -784,6 +831,7 @@ def find_text(
         escape_guard.check()
         hits = find_all_text(query, hwnd=hwnd, region=region, mode=m, exact=exact)
         if hits:
+            index = _unambiguous_index(hits, index)
             if not (-len(hits) <= index < len(hits)):
                 return None
             return {**hits[index], "total_hits": len(hits)}

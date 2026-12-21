@@ -232,14 +232,20 @@ def _target(tool, kwargs):
 
 
 def run(tool, func, *args, **kwargs):
-    from windows_mcp.desktop.focus_recovery import cancel_pending
+    from windows_mcp.desktop import focus_recovery as focus, virtual_pointer
 
     try:
         timeout = max(1, min(90, int(os.getenv("WINDOWS_MCP_QUEUE_TIMEOUT", "45"))))
     except ValueError:
         timeout = 45
     with shared().turn(timeout=timeout, target=lambda: _target(tool, kwargs)):
-        cancel_pending()
+        focus.cancel_pending()
+        client = target = None
+        if (tool in focus.STANDALONE and virtual_pointer.enabled() and focus.return_after()
+                and os.getenv("WINDOWS_MCP_CLIENT", "auto").lower() != "off"):
+            target = _target(tool, kwargs)
+            if target:
+                client = focus.ai_client.locate(activity.client_name.get())
         token = activity.begin(tool)
         result = None
         completed = False
@@ -247,6 +253,8 @@ def run(tool, func, *args, **kwargs):
             result = func(*args, **kwargs)
             if isinstance(result, str) and result.startswith("[ESC_ABORT]"):
                 shared().abort_waiters()
+            elif client:
+                focus.arm_fallback(client, target, focus.return_after())
             completed = True
             return result
         finally:

@@ -595,6 +595,8 @@ def _run_server(
             try:
                 mcp.run(transport=Transport.STDIO.value, show_banner=False)
             finally:
+                from windows_mcp.desktop.focus_recovery import cancel_pending
+                cancel_pending()
                 operation_queue.enabled = False
         case Transport.SSE.value | Transport.STREAMABLE_HTTP.value:
             uvicorn_config: dict = {}
