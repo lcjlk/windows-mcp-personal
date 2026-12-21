@@ -2,7 +2,7 @@
 
 [简体中文](#zh) · [English](#en) · [Download ZIP](https://github.com/lcjlk/windows-mcp-personal/releases/latest/download/Windows-MCP-Personal.zip) · [Releases](https://github.com/lcjlk/windows-mcp-personal/releases/latest) · [CI](https://github.com/lcjlk/windows-mcp-personal/actions/workflows/release.yml)
 
-**Windows x64 · Local MCP over stdio · v0.5.0**
+**Windows x64 · Local MCP over stdio · v0.5.1**
 
 <a id="zh"></a>
 
@@ -31,6 +31,8 @@
 <a id="install-zh"></a>
 
 ### 安装并验证
+
+**DeepSeek Harness Desktop 0.3.x** 用户完成下方第 1、2 步后，解压到固定目录，直接跳到 [DSH 快速接入](#dsh-zh)，无需依次安装两种模式。请确认包内 `VERSION` 至少为 0.5.1。旧版 ZIP 不含这个入口。
 
 1. 在 Windows x64 上用普通权限安装 [PowerShell 7](https://aka.ms/powershell) 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。安装后重新打开终端，运行 `pwsh --version` 和 `uv --version`。只有 Windows PowerShell 5.1 时需要另装 PowerShell 7。
 2. 从[同一次发布](https://github.com/lcjlk/windows-mcp-personal/releases/latest)下载 `Windows-MCP-Personal.zip` 和 `SHA256SUMS.txt`，放在同一目录。在该目录打开 PowerShell，核对哈希。输出为 `False` 时停止，重新下载核对。
@@ -103,6 +105,23 @@ $expected = ((Get-Content .\SHA256SUMS.txt -First 1) -split '\s+')[0]
 <a id="dsh-zh"></a>
 
 #### DeepSeek Harness（DSH）
+
+**桌面版 0.3.x 快速接入**　打开 DSH，使用默认 desktop 配置。在包含 `Install.cmd` 的文件夹运行以下命令。它会安装锁定的依赖、检查 stdio 工具、按需加载工具并预览配置变更。预检不会写入 DSH。
+
+~~~powershell
+.\Install.cmd --dsh
+~~~
+
+输出 `add` 表示新增，`switch path` 表示只切换原有 Personal 的程序和工作目录，`unchanged` 表示已匹配。确认后运行下面这一条命令即可完成接入，也可直接用它进行首次安装。
+
+~~~powershell
+.\Install.cmd --dsh --apply
+~~~
+
+- 默认标准模式。仅观察时在命令中追加 `--observe`。不支持管理员模式。检测到自定义权限、不同工具清单、旧桥或同名服务时会停止，请手动核对导出的 `dsh.manager.patch.yml`，不要覆盖整个配置。
+- 需要写入时，脚本先将原文件备份到 `%LOCALAPPDATA%\Windows-MCP-Personal\dsh-backup`。配置已在安装期间改变时请重新预检。退出码 2 表示配置已保存，尚未确认进程启动。重启 DSH，不要反复安装。
+- 新开对话，发送「只调用一次 `mcp__windows__ControlStatus`，必要时先用 `mcp__windows__load_tools` 加载它，返回原始状态」。展开工具记录核对实际调用。返回 `state: disabled` 表示控制协调开关关闭，工具仍然可用。
+- 使用离线缓存、便携版工具或需要恢复旧配置时，见[快速部署说明](custom/README.md)。旧版或第三方桥按下面的手工步骤操作。
 
 1. 已装 `dsh-windows-mcp` 时，先备份活动 profile 的 `cordis.patch.yml`，找到 `id: windows-mcp-bridge`。将 `dsh.cordis.patch.yml` 中的启动命令、参数、工作目录、超时和环境变量按原缩进合并到现有 `config`，保留原名称与授权限制。不要重复添加桥。
 2. 重启对应 profile，在桥接日志检查 `windows` 服务并运行观察测试。插件更新后复查配置。仅当宿主支持 `mcpServers` JSON 时才改用 `deepseek-harness.mcp.json`，不要同时加载两份。
@@ -180,6 +199,8 @@ These are the exact revisions used by this fork. Each project numbers its releas
 
 ### Install and verify
 
+**DeepSeek Harness Desktop 0.3.x** users can finish steps 1 and 2, extract to a permanent folder and skip to [DSH quick setup](#dsh-en). Check that the archive's `VERSION` is 0.5.1 or later. Earlier archives lack this option.
+
 1. Install [PowerShell 7](https://aka.ms/powershell) and [uv](https://docs.astral.sh/uv/getting-started/installation/) on Windows x64. Open a fresh, non-elevated terminal and run `pwsh --version` and `uv --version`. Windows PowerShell 5.1 alone is insufficient.
 2. Download `Windows-MCP-Personal.zip` and `SHA256SUMS.txt` from the [same release](https://github.com/lcjlk/windows-mcp-personal/releases/latest). Run this in their directory. If it prints `False`, stop and download both files again.
 
@@ -251,6 +272,23 @@ Use a host that can start a local process on the same Windows desktop. Back up t
 <a id="dsh-en"></a>
 
 #### DeepSeek Harness (DSH)
+
+**Desktop 0.3.x quick setup** — Open DSH with its default desktop profile. From the directory containing `Install.cmd`, run the preview below. It installs locked dependencies and checks stdio tools without modifying DSH.
+
+~~~powershell
+.\Install.cmd --dsh
+~~~
+
+The plan shows `add`, `switch path` (only the executable and working directory change) or `unchanged`. To connect, run the following command. It can also be used alone on first install.
+
+~~~powershell
+.\Install.cmd --dsh --apply
+~~~
+
+- Standard mode is the default. Append `--observe` for observation only. Elevation is unavailable. If the script detects custom permissions, a different tool list, a legacy bridge or a name conflict, review the generated `dsh.manager.patch.yml` manually. Keep the rest of your profile intact.
+- Changes are backed up under `%LOCALAPPDATA%\Windows-MCP-Personal\dsh-backup`. Repeat the preview if the profile changed during setup. Exit code 2 means the profile was saved but activation is pending. Restart DSH instead of reinstalling.
+- In a fresh chat, ask the model to call `mcp__windows__ControlStatus` once, loading it via `mcp__windows__load_tools` if needed. Expand the tool history to verify the call. A `disabled` state refers to control coordination.
+- See [setup notes](custom/README.md) for cache reuse, portable tools and rollback. For older third-party bridges, follow the manual steps below.
 
 1. With `dsh-windows-mcp` installed, back up the active profile's `cordis.patch.yml`. Find `id: windows-mcp-bridge` and merge the command, arguments, working directory, timeouts and environment from `dsh.cordis.patch.yml` into its existing `config`. Preserve indentation, names and authorization limits. Keep a single bridge.
 2. Restart that profile, check the bridge logs for the `windows` server and run the observation prompt. Recheck after plugin upgrades. Use `deepseek-harness.mcp.json` instead only for a host accepting `mcpServers` JSON.

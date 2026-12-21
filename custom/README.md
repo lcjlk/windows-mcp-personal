@@ -1,5 +1,13 @@
 # 本机设置与发布
 
+## DSH Desktop 0.3.x
+
+运行 `Install.cmd --dsh` 预检。运行 `Install.cmd --dsh --apply` 才写入默认 desktop 配置。两者都会进行一次工具自检，无需另跑通用安装命令。脚本依次检查 PATH、常用安装目录和便携工具目录，复用 uv 能找到的匹配版本 Python。使用已信任的便携工具时，将 `WINDOWS_MCP_TOOLS` 设置成同时包含 `uv\uv.exe` 和 `pwsh\pwsh.exe` 的工具目录，或将工具放进安装目录下的 `windows-mcp-tools`。首次使用优先尝试已有 uv 缓存，缓存不全或被锁时使用安装目录下的 `.uv-cache-dsh`。不要同时对同一目录执行两次安装。
+
+恢复时先退出 DSH，比较安装时输出的备份与 `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml`。如果安装后有其他配置变化，只还原 `mcp-windows-personal` 对应的改动。保留旧安装目录直到新会话验证成功。备份可能含有私人设置，请勿公开。
+
+For portable tools, set `WINDOWS_MCP_TOOLS` to a trusted folder containing `uv\uv.exe` and `pwsh\pwsh.exe`, or place them under `windows-mcp-tools` inside the installation folder. Setup tries the existing uv cache offline first, then uses a private `.uv-cache-dsh` on a miss or lock. Run one installer per directory. To roll back, exit DSH and compare the printed backup with `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml`. Restore just the Personal entry if other settings have changed. Keep the old install until verification succeeds and keep backups private.
+
 用 settings.local.json 覆盖同目录的 settings.json，例如以下内容可额外关闭两个工具。排除项叠加生效，所有候选工具被排除时导出失败。仅白名单内的环境变量会写入配置。
 
 ~~~json

@@ -103,7 +103,8 @@ def main():
                 seen.add(name)
             if (
                 required
-                | {"COMMIT.txt", "custom/setup.ps1", "uv.lock", "src/windows_mcp/__main__.py"}
+                | {"COMMIT.txt", "custom/setup.ps1", "custom/dsh.ps1", "custom/dsh_profile.py",
+                   "uv.lock", "src/windows_mcp/__main__.py"}
             ) - seen:
                 raise ValueError("Incomplete installer")
     print(f"Verified {len(files)} files at {head} for {version}")

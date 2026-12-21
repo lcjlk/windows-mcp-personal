@@ -4,6 +4,8 @@ pushd "%~dp0" || exit /b 1
 set "mode="
 set "check="
 set "pauseAfter=1"
+set "dsh="
+set "apply="
 :options
 if "%~1"=="" goto :ready
 if /I "%~1"=="--standard" (
@@ -12,17 +14,37 @@ if /I "%~1"=="--standard" (
   set "mode=%mode% -Observe"
 ) else if /I "%~1"=="--admin" (
   set "mode=%mode% -AdminDesktop"
+) else if /I "%~1"=="--dsh" (
+  set "dsh=1"
+  set "pauseAfter=0"
+) else if /I "%~1"=="--apply" (
+  set "apply=-Apply"
 ) else if /I "%~1"=="--check" (
   set "check=-Check"
 ) else if /I "%~1"=="--no-pause" (
   set "pauseAfter=0"
 ) else (
-  echo Usage: Install.cmd [--standard ^| --observe ^| --admin] [--check] [--no-pause]
+  echo Usage: Install.cmd [--standard ^| --observe ^| --admin] [--check] [--no-pause] [--dsh [--apply]]
   goto :fail
 )
 shift
 goto :options
 :ready
+if defined dsh (
+  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File ".\custom\dsh.ps1" %mode% %apply%
+  if errorlevel 2 (
+    popd
+    exit /b 2
+  )
+  if errorlevel 1 goto :fail
+  popd
+  exit /b 0
+)
+if defined apply (
+  echo --apply requires --dsh.
+  popd
+  exit /b 1
+)
 echo Windows MCP Personal - current permissions unless --admin is specified.
 where.exe uv.exe >nul 2>&1 || (
   echo Install uv first: https://docs.astral.sh/uv/

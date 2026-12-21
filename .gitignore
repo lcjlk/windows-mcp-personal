@@ -175,6 +175,8 @@ experiment
 
 # Machine-specific exported configs and distribution files
 /client-config*/
+/.uv-cache-dsh/
+/windows-mcp-tools/
 /local-admin/
 /local-standard/
 /Windows-MCP-Custom.zip
