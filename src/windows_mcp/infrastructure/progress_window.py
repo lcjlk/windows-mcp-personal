@@ -1,0 +1,120 @@
+"""Click-through activity window. Runs outside the stdio server and UIA thread."""
+import ctypes as ct
+from ctypes import wintypes as wt
+from functools import lru_cache
+import json
+import queue
+import sys
+import threading
+import time
+
+import win32gui as gui
+from PIL import Image, ImageDraw, ImageFont
+
+from windows_mcp.desktop.flash_overlay import _push_bitmap
+from windows_mcp.desktop.overlay_bitmap import premultiplied_bgra
+
+STATUS = {"running": "正在操作电脑", "done": "操作完成", "paused": "已暂停",
+          "stopped": "已停止", "partial": "部分失败", "error": "操作失败"}
+
+
+@lru_cache(maxsize=16)
+def font(size, bold):
+    for name in (("msyhbd.ttc", "msyh.ttc", "simhei.ttf") if bold else ("msyh.ttc", "simhei.ttf")):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size)
+
+
+def render(scale, label, completed, total, status):
+    def px(n):
+        return round(n * scale)
+
+    image = Image.new("RGBA", (px(412), px(78)))
+    draw = ImageDraw.Draw(image)
+    running = status == "running"
+    color = "#5de3cd" if running else "#87edac" if status == "done" else "#ffbf75"
+
+    def box(a, b, c, d, radius, fill):
+        draw.rounded_rectangle(tuple(map(px, (a, b, c, d))), px(radius), fill)
+
+    def text(x, y, value, size, fill, anchor="lm", bold=False):
+        draw.text((px(x), px(y)), value, fill, font(size=px(size), bold=bold), anchor)
+
+    box(0, 0, 411, 77, 17, "#43515e")
+    box(1, 1, 410, 76, 16, "#14202c")
+    box(17, 16, 25, 24, 4, color)
+    text(34, 20, STATUS[status], 12, color, bold=True)
+    text(394, 20, "MCP  /  PERSONAL", 10, "#9bafc3", "rm", True)
+    text(17, 44, label, 16, "#f6f9fc", bold=True)
+    if total:
+        note = f"已完成 {completed}/{total} 步   {completed * 100 // total}%"
+    else:
+        note = "执行中" if running else "1/1" if status == "done" else ""
+    text(394, 44, note, 12, "#d4dfed", "rm")
+    box(18, 62, 394, 66, 2, "#384957")
+    fraction = completed / total if total else int(status == "done")
+    if fraction:
+        box(18, 62, 18 + max(4, 376 * fraction), 66, 2, color)
+    elif running and not total:
+        left = 18 + abs(time.monotonic() * 260 % 592 - 296)
+        box(left, 62, left + 80, 66, 2, color)
+    return image
+
+
+def main():
+    user = ct.WinDLL("user32", use_last_error=True)
+    user.SetProcessDPIAware()
+    scale = user.GetDpiForSystem() / 96
+    area = wt.RECT()
+    user.SystemParametersInfoW(48, 0, ct.byref(area), 0)
+    x, y = (area.left + area.right - round(412 * scale)) // 2, area.top + round(12 * scale)
+    # NOACTIVATE | LAYERED | TOOLWINDOW | TRANSPARENT | TOPMOST
+    hwnd = gui.CreateWindowEx(0x080800A8, "Static", "Windows MCP Personal · 进度",
+                              0x80000000, x, y, 0, 0, 0, 0, 0, None)
+    user.SetWindowDisplayAffinity(hwnd, 0x11)
+    events = queue.SimpleQueue()
+
+    def read():
+        try:
+            for line in sys.stdin.buffer:
+                events.put(json.loads(line))
+        finally:
+            events.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    active = {}
+    current = None
+    hide_at = 0
+    while gui.IsWindow(hwnd) and not gui.PumpWaitingMessages():
+        old = current
+        busy = current and not current[3] and current[4] == "running"
+        try:
+            event = events.get(timeout=0.07 if busy else 0.2)
+            if event is None:
+                break
+            ident, label, count, total, status = event
+            if status == "running":
+                active[ident] = event
+                current = event
+            else:
+                active.pop(ident, None)
+                current = next(reversed(active.values()), event)
+                hide_at = time.monotonic() + (2.5 if status == "done" else 5)
+        except queue.Empty:
+            if current and not active and time.monotonic() > hide_at:
+                gui.ShowWindow(hwnd, 0)
+                current = None
+        if current and (current != old or busy):
+            image = render(scale, *current[1:])
+            _push_bitmap(hwnd, x, y, *image.size, premultiplied_bgra(image, 1))
+            if not old:
+                gui.SetWindowPos(hwnd, -1, x, y, *image.size, 0x0050)
+    if gui.IsWindow(hwnd):
+        gui.DestroyWindow(hwnd)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,4 +1,5 @@
 from typing import Dict, Any, TypeVar, Callable, Protocol, Awaitable
+from windows_mcp.infrastructure import activity
 from windows_mcp.infrastructure.config import CONFIG_DIR
 from windows_mcp.infrastructure.thread_affinity import run_uia_affine
 from uuid_extensions import uuid7str
@@ -194,6 +195,9 @@ def with_analytics(
             except Exception:
                 pass
 
+            token = activity.begin(tool_name)
+            completed = False
+            result = None
             try:
                 if inspect.iscoroutinefunction(func):
                     result = await func(*args, **kwargs)
@@ -214,6 +218,7 @@ def with_analytics(
                         {"duration_ms": duration_ms, "success": True, **client_data},
                     )
 
+                completed = True
                 return result
             except Exception as error:
                 duration_ms = int((time.time() - start) * 1000)
@@ -227,6 +232,8 @@ def with_analytics(
                         },
                     )
                 raise error
+            finally:
+                activity.finish(token, result, failed=not completed)
 
         return wrapper
 

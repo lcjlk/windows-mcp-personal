@@ -28,7 +28,7 @@ from windows_mcp import uia
 from windows_mcp.desktop.text_finder import escape_guard
 from windows_mcp.desktop.window_access import input_warning
 from windows_mcp.desktop.utils import as_bool as _as_bool
-from windows_mcp.infrastructure import with_analytics
+from windows_mcp.infrastructure import activity, with_analytics
 
 logger = logging.getLogger(__name__)
 
@@ -477,6 +477,28 @@ def _extract_settled_tree(
     return elements, sig_map, status, partial
 
 
+def _rows(elements, prefix=""):
+    """Factor repeated control metadata without changing order, ids or values."""
+    from itertools import groupby
+
+    if not activity.compact():
+        return [prefix + e["desc"] for e in elements]
+    rows = []
+    for (kind, patterns), group in groupby(
+        elements, key=lambda e: (e.get("type"), tuple(e.get("patterns", ())))
+    ):
+        items = list(group)
+        suffix = f" [{','.join(patterns)}]" if patterns else ""
+        if not kind or len(items) < 4 or len(kind + suffix) < 7:
+            rows.extend(prefix + e["desc"] for e in items)
+            continue
+        rows.append(f"{prefix}{kind}{suffix} ×{len(items)}")
+        for e in items:
+            desc = e["desc"].removeprefix(f"[#{e['index']}] {kind} ").removesuffix(suffix)
+            rows.append(f"  #{e['index']} {desc}")
+    return rows
+
+
 def capture_window_state_text(
     window: str | None = None,
     *,
@@ -523,17 +545,14 @@ def capture_window_state_text(
             lines.append(
                 f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff: +{len(added)} ~{len(changed)} -{len(removed_keys)} (共 {len(elements)} 项)"
             )
-            for e in added[:80]:
-                lines.append(f"+ {e['desc']}")
-            for e in changed[:40]:
-                lines.append(f"~ {e['desc']}")
+            lines.extend(_rows(added[:80], "+ "))
+            lines.extend(_rows(changed[:40], "~ "))
             for rk in removed_keys[:25]:
                 label = rk.split("#")[0].replace("|", " ")
                 lines.append(f"- {label}")
     else:
         lines.append(f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Full ({len(elements)} 项)")
-        for e in list(elements.values())[:120]:
-            lines.append(e["desc"])
+        lines.extend(_rows(list(elements.values())[:120]))
 
     dt_ms = (time.perf_counter() - t0) * 1000
     settle_tag = f" Settled={settle_status}" if settle_status else ""

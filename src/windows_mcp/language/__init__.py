@@ -162,7 +162,17 @@ async def apply(mcp, text: Text) -> None:
 
     Tools removed by the tool filter are not registered, so they are skipped.
     """
+    from windows_mcp.infrastructure.activity import compact
+
     mcp.instructions = text.instructions
+    if compact() and text.tag in ("zh-CN", "zh-SG"):
+        mcp.instructions = (
+            "仅使用已开放工具。先用 WindowState 按窗口读取增量；需要完整树时 diff=false。"
+            "连续确定动作合并为 Batch，按需 return_state=true；等待用 WaitFor，避免轮询截图。"
+            "图像仅在视觉判断时请求，优先局部截图，按 Origin 和 Scale 换算坐标。"
+            "窗口变化后刷新编号；遇 ESC_ABORT 或用户接管立即停手，不重试。"
+            "启用控制协调时，结束或等用户前调用 ControlStatus(release=true)。破坏性操作须先确认。"
+        )
     for tool in await mcp.list_tools():
         if tool.name not in text.descriptions:
             continue

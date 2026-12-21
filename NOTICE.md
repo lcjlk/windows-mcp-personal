@@ -1,6 +1,6 @@
-# Windows MCP Personal 0.1.0
+# Windows MCP Personal 0.2.0
 
-Derived from [MythrynOS/windows-mcp-custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df). Personal adds bounded window snapshots, current-permission defaults, an observation profile and a local protocol check. The administrator helper is optional in this edition. The following attribution describes the parent distribution.
+Derived from [MythrynOS/windows-mcp-custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df). Personal adds bounded window snapshots, current-permission defaults, an observation profile a local protocol check, compact responses and a desktop progress window. The administrator helper is optional in this edition. The following attribution describes the parent distribution.
 
 # 来源与改动 / Attribution
 

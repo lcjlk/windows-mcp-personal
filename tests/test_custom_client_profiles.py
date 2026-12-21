@@ -55,6 +55,8 @@ def test_current_permissions(project, flags):
     entry = read_entry(project)
     assert entry["command"] == str(project / ".venv/Scripts/windows-mcp.exe")
     assert entry["env"]["ANONYMIZED_TELEMETRY"] == "false"
+    assert entry["env"]["WINDOWS_MCP_COMPACT"] == "1"
+    assert entry["env"]["WINDOWS_MCP_PROGRESS"] == "1"
     tools = set(entry["args"][-1].split(","))
     if "-Observe" in flags:
         assert tools == {"WindowState", "DisplayInventory"}

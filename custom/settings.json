@@ -2,6 +2,8 @@
   "language": "zh-CN",
   "excludeTools": [],
   "env": {
+    "WINDOWS_MCP_COMPACT": "1",
+    "WINDOWS_MCP_PROGRESS": "1",
     "ANONYMIZED_TELEMETRY": "false",
     "PYTHONUNBUFFERED": "1",
     "WINDOWS_MCP_DISABLE_FLASH": "1",

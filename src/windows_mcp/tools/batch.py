@@ -53,7 +53,7 @@ from windows_mcp.desktop.text_finder import (
 )
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.desktop.utils import as_int_list as _as_int_list
-from windows_mcp.infrastructure import with_analytics
+from windows_mcp.infrastructure import activity, with_analytics
 from windows_mcp.tools._snapshot_helpers import (
     _as_region,
     _image_origin,
@@ -415,6 +415,7 @@ def _run_nested_steps(
             err = _check_expect_window(expect_window, s_idx)
             if err:
                 raise RuntimeError(f"{label}: {err}")
+        activity.nested(sub["op"])
         summary = _run_step(desktop, owner, sub, ctx_cfg=ctx_cfg, depth=depth + 1)
         results.append(summary)
     return results
@@ -1159,6 +1160,13 @@ def _encode_image_bytes(
         return data, "jpeg", coord_factor, (final_w, final_h)
 
 
+def _brief_details(steps, summaries):
+    # Only omit acknowledgments that repeat caller-supplied inputs.
+    simple = {"click", "move", "drag", "type", "paste", "scroll", "wait", "shortcut"}
+    return [line for step, line in zip(steps, summaries, strict=True)
+            if step["op"] not in simple or "skipped" in line or "warning" in line.lower()]
+
+
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
@@ -1300,7 +1308,9 @@ def register(mcp, *, get_desktop, get_analytics):
             except Exception as exc:
                 return f"[REVIEW_FAILED] {exc}。检查现场，禁止自动重试。"
 
+        successful = 0
         for idx, step in enumerate(parsed_steps, start=1):
+            activity.step(step["op"], successful, len(parsed_steps))
             try:
                 escape_guard.check()
             except EscapeAbortedError as exc:
@@ -1316,6 +1326,7 @@ def register(mcp, *, get_desktop, get_analytics):
             try:
                 summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
                 done_summaries.append(f"{idx}. {summary}")
+                successful += 1
             except EscapeAbortedError as exc:
                 done_summaries.append(f"{idx}. ABORTED(esc)")
                 aborted_reason = str(exc)
@@ -1335,6 +1346,8 @@ def register(mcp, *, get_desktop, get_analytics):
                     aborted_reason = msg
                     break
 
+        if not (aborted_reason or yielded_reason or esc_aborted):
+            activity.step("finalize", successful, len(parsed_steps))
         t_act = time.perf_counter() - started
         if escape_guard.is_aborted():
             esc_aborted = True
@@ -1418,7 +1431,12 @@ def register(mcp, *, get_desktop, get_analytics):
                 pass
             t_state = time.perf_counter() - state_t0
 
+        brief = activity.compact() and succeeded
+
         def _make_header(t_shot: float = 0.0) -> str:
+            if brief:
+                prefix = f"[Recipe={loaded_recipe_name}] " if loaded_recipe_name else ""
+                return f"{prefix}Batch 完成 {len(parsed_steps)}/{len(parsed_steps)}"
             t_total = time.perf_counter() - started
             timing = f"total={t_total:.2f}s (act={t_act:.2f}s"
             if t_state > 0:
@@ -1436,7 +1454,8 @@ def register(mcp, *, get_desktop, get_analytics):
                 base = f"Batch 完成 ({len(done_summaries)}/{len(parsed_steps)} 步, {timing})"
             return (f"[Recipe={loaded_recipe_name}] " + base) if loaded_recipe_name else base
 
-        detail = "\n".join(done_summaries)
+        detail = "\n".join(_brief_details(parsed_steps, done_summaries)
+                           if brief else done_summaries)
         tail = recipe_saved_note + collected_block + state_block
 
         if not want_shot and not save_path:
