@@ -77,7 +77,7 @@ if (!$ready -and !(Test-Path -LiteralPath $localCache)) {
 if (!$ready) {
     Write-Host 'Using installation-specific uv cache. Missing dependencies may need downloading.'
     & $uv @syncArgs --cache-dir $localCache
-    if ($LASTEXITCODE) { throw 'uv sync failed. Check network access and other installers in this directory.' }
+    if ($LASTEXITCODE) { throw 'uv sync failed. Check uv write access to the installation folder, network access and concurrent installers.' }
 }
 $export = Join-Path $root ('client-config-dsh-' + [guid]::NewGuid().ToString('N').Substring(0,8))
 $options = @()

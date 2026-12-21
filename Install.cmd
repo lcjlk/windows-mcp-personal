@@ -30,16 +30,7 @@ if /I "%~1"=="--standard" (
 shift
 goto :options
 :ready
-if defined dsh (
-  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File ".\custom\dsh.ps1" %mode% %apply%
-  if errorlevel 2 (
-    popd
-    exit /b 2
-  )
-  if errorlevel 1 goto :fail
-  popd
-  exit /b 0
-)
+if defined dsh goto :dshSetup
 if defined apply (
   echo --apply requires --dsh.
   popd
@@ -63,6 +54,12 @@ echo Merge only the entry you need. No client settings were changed.
 popd
 if "%pauseAfter%"=="1" pause
 exit /b 0
+:dshSetup
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File ".\custom\dsh.ps1" %mode% %apply%
+set "result=%errorlevel%"
+if "%result%"=="1" echo DSH setup failed. Check script policy and folder permissions. See custom\README.md.
+popd
+exit /b %result%
 :fail
 echo Installation failed. See README.md.
 popd

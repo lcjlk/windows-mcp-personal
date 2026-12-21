@@ -2,6 +2,10 @@
 
 ## DSH Desktop 0.3.x
 
+如果系统拒绝运行脚本，或 uv 报 `Access denied`，先核实使用的是可信来源的安装包、允许本地脚本的环境和当前用户可写的安装目录。便携工具也可能受所在目录限制。不要为了安装而关闭安全策略或使用管理员权限。
+
+If scripts are blocked or uv reports access denied, verify the package source, use a location where local scripts are permitted and check that the tool can write to the install folder. Portable tools can have location-specific restrictions. Keep machine security policies and normal user privileges in place.
+
 运行 `Install.cmd --dsh` 预检。运行 `Install.cmd --dsh --apply` 才写入默认 desktop 配置。两者都会进行一次工具自检，无需另跑通用安装命令。脚本依次检查 PATH、常用安装目录和便携工具目录，复用 uv 能找到的匹配版本 Python。使用已信任的便携工具时，将 `WINDOWS_MCP_TOOLS` 设置成同时包含 `uv\uv.exe` 和 `pwsh\pwsh.exe` 的工具目录，或将工具放进安装目录下的 `windows-mcp-tools`。首次使用优先尝试已有 uv 缓存，缓存不全或被锁时使用安装目录下的 `.uv-cache-dsh`。不要同时对同一目录执行两次安装。
 
 恢复时先退出 DSH，比较安装时输出的备份与 `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml`。如果安装后有其他配置变化，只还原 `mcp-windows-personal` 对应的改动。保留旧安装目录直到新会话验证成功。备份可能含有私人设置，请勿公开。
