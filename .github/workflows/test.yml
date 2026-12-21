@@ -31,3 +31,8 @@ jobs:
 
       - name: Run unit tests
         run: uv run --frozen --extra dev pytest
+      - name: Verify personal profiles over stdio
+        shell: pwsh
+        run: |
+          .\custom\setup.ps1 -SkipInstall -Check -Observe -ExportClients client-config-observe
+          .\custom\setup.ps1 -SkipInstall -Check -ExportClients client-config

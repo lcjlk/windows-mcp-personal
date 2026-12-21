@@ -1,4 +1,4 @@
-"""Build the Windows-MCP Custom source installer from a committed Git tree."""
+"""Build the Windows-MCP Personal source installer from a committed Git tree."""
 import hashlib
 import subprocess
 import sys
@@ -6,9 +6,9 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "Windows-MCP-Custom"
+NAME = "Windows-MCP-Personal"
 FIXED = {
-    "README.md", "README.zh-CN.md", "AGENTS.md", "NOTICE.md", "VERSION", "LICENSE.md",
+    "README.md", "custom/doctor.py", "AGENTS.md", "NOTICE.md", "VERSION", "LICENSE.md",
     "Install.cmd", "pyproject.toml", "uv.lock", ".python-version",
     "custom/README.md", "custom/settings.json", "custom/setup.ps1",
     "custom/resolve-gsudo.ps1", "custom/export-clients.ps1", "custom/skill/windows-desktop-fast/SKILL.md",

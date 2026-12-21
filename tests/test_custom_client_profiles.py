@@ -3,6 +3,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -30,37 +31,63 @@ def project(tmp_path):
 def invoke(root, *args):
     return subprocess.run(
         ["pwsh", "-NoProfile", "-NonInteractive", "-File", "custom/setup.ps1",
-         "-SkipInstall", "-SkipSkill", *args],
+         "-SkipInstall", *args],
         cwd=root, capture_output=True, timeout=30,
     )
 
 
-def test_export_and_legacy_share_admin_default(project):
+def read_entry(root):
+    out = root / "out"
+    key = "windows-mcp-personal"
+    entry = json.loads((out / "mcp.json").read_text("utf8"))["mcpServers"][key]
+    vscode = json.loads((out / "vscode.mcp.json").read_text("utf8"))["servers"][key]
+    codex = tomllib.loads((out / "codex.toml").read_text("utf8"))["mcp_servers"][key]
+    for name, value in entry.items():
+        assert vscode[name] == codex[name] == value
+    return entry
+
+
+@pytest.mark.parametrize("flags", [[], ["-StandardDesktop"], ["-Observe"]])
+def test_current_permissions(project, flags):
+    (project / "custom/resolve-gsudo.ps1").write_text("throw 'unexpected elevation'")
+    result = invoke(project, "-ExportClients", "out", *flags)
+    assert result.returncode == 0, result.stderr
+    entry = read_entry(project)
+    assert entry["command"] == str(project / ".venv/Scripts/windows-mcp.exe")
+    assert entry["env"]["ANONYMIZED_TELEMETRY"] == "false"
+    tools = set(entry["args"][-1].split(","))
+    if "-Observe" in flags:
+        assert tools == {"WindowState", "DisplayInventory"}
+    else:
+        assert len(tools) == 12 and {"Batch", "Click"} <= tools
+        assert tools.isdisjoint({"Registry", "PowerShell", "FileSystem"})
+    assert invoke(project, "-ExportClients", "out").returncode != 0
+
+
+def test_admin_requires_explicit_choice(project):
     helper = project / "custom/resolve-gsudo.ps1"
     helper.write_text("param([string]$GsudoPath)\n'C:\\Tools\\gsudo.exe'\n", encoding="utf8")
-    assert invoke(project, "-ExportClients", "out").returncode == 0
-    entry = json.loads((project / "out/mcp.json").read_text("utf8"))["mcpServers"]["windows-mcp"]
+    assert invoke(project, "-ExportClients", "out", "-AdminDesktop").returncode == 0
+    entry = read_entry(project)
     assert entry["command"] == r"C:\Tools\gsudo.exe"
     assert entry["args"][:4] == ["--direct", "--loglevel", "Error",
                                  str(project / ".venv/Scripts/windows-mcp.exe")]
-    assert "--tools" in entry["args"]
-    assert "PowerShell" not in entry["args"][-1]
-    cfg = project / "config.json"
-    cfg.write_text('{"mcpServers":{"other":{"command":"untouched"}}}', encoding="utf8")
-    assert invoke(project, "-AntigravityConfigPath", str(cfg)).returncode == 0
-    clients = json.loads(cfg.read_text("utf8"))["mcpServers"]
-    assert clients["other"] == {"command": "untouched"}
-    assert clients["windows-mcp"] == entry
 
 
-def test_standard_opt_out_and_invalid_helper(project):
-    fake = project / "gsudo.exe"
-    fake.write_bytes(b"unsigned")
-    assert invoke(project, "-ExportClients", "bad", "-GsudoPath", str(fake)).returncode != 0
-    assert not (project / "bad").exists()
-    assert invoke(project, "-ExportClients", "conflict", "-StandardDesktop",
-                  "-AdminDesktop").returncode != 0
-    assert not (project / "conflict").exists()
-    assert invoke(project, "-ExportClients", "normal", "-StandardDesktop").returncode == 0
-    config = json.loads((project / "normal/mcp.json").read_text("utf8"))
-    assert config["mcpServers"]["windows-mcp"]["command"] == str(project / ".venv/Scripts/windows-mcp.exe")
+@pytest.mark.parametrize("flags", [
+    ["-AdminDesktop", "-StandardDesktop"], ["-AdminDesktop", "-Observe"],
+    ["-Observe", "-StandardDesktop"], ["-GsudoPath", "fake.exe"],
+    ["-AdminDesktop", "-Check"], ["-AdminDesktop", "-GsudoPath", "fake.exe"],
+])
+def test_reject_invalid_options(project, flags):
+    (project / "fake.exe").write_bytes(b"unsigned")
+    assert invoke(project, "-ExportClients", "out", *flags).returncode != 0
+    assert not (project / "out").exists()
+
+
+def test_empty_allowlist_fails_closed(project):
+    (project / "custom/settings.local.json").write_text(
+        '{"excludeTools":["WindowState","DisplayInventory"]}'
+    )
+    assert invoke(project, "-ExportClients", "out", "-Observe").returncode != 0
+    assert not (project / "out").exists()

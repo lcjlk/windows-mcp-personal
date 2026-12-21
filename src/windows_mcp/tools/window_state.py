@@ -15,7 +15,9 @@ import ctypes.wintypes
 import io
 import logging
 import time
-from typing import Any
+from collections import OrderedDict
+from threading import Lock
+from typing import Any, NamedTuple
 
 from fastmcp import Context
 from fastmcp.utilities.types import Image
@@ -31,9 +33,15 @@ from windows_mcp.infrastructure import with_analytics
 logger = logging.getLogger(__name__)
 
 # 按 HWND 记录上一次交付的窗口树快照、[#idx] 控件映射与版本号（防止内部探测覆盖或索引漂移）
-_LAST_SNAPSHOTS: dict[int, dict[str, str]] = {}
-_LAST_ELEMENTS: dict[int, dict[int, dict[str, Any]]] = {}
-_LAST_REVS: dict[int, int] = {}
+class _WindowSnapshot(NamedTuple):
+    rev: int
+    signatures: dict[str, str]
+    elements: dict[int, dict[str, Any]]
+
+
+_CACHE_LIMIT = 32
+_CACHE_LOCK = Lock()
+_CACHE: OrderedDict[int, _WindowSnapshot] = OrderedDict()
 _LAST_HWND: int | None = None
 _REV_SEQ = 0
 
@@ -213,24 +221,24 @@ def get_cached_element(
     rev: int | None = None,
 ) -> dict[str, Any] | None:
     """获取最近一次已交付 WindowState 缓存的 [#index] 控件信息；若传了过期 rev 则拒绝返回。"""
-    hwnd = _LAST_HWND
+    hwnd = None
     if window:
         try:
             hwnd, _, _ = resolve_window_hwnd(window)
         except Exception:
             return None
-    if hwnd is None:
+    with _CACHE_LOCK:
+        target = hwnd if window else _LAST_HWND
+        snapshot = _CACHE.get(target) if target is not None else None
+    if snapshot is None or (rev is not None and snapshot.rev != int(rev)):
         return None
-    if rev is not None and _LAST_REVS.get(hwnd) != int(rev):
-        return None
-    table = _LAST_ELEMENTS.get(hwnd)
-    if not table:
-        return None
-    return table.get(int(index))
+    return snapshot.elements.get(int(index))
 
 
 def get_last_rev(hwnd: int) -> int:
-    return _LAST_REVS.get(hwnd, 0)
+    with _CACHE_LOCK:
+        snapshot = _CACHE.get(hwnd)
+        return snapshot.rev if snapshot else 0
 
 
 def _detect_patterns(ctrl: Any) -> tuple[list[str], dict[str, Any]]:
@@ -488,15 +496,18 @@ def capture_window_state_text(
     elements, sig_map, settle_status, partial = _extract_settled_tree(
         hwnd, max_nodes=clamped_max, wait_settled=wait_settled, settle_timeout=settle_timeout
     )
-    prev = _LAST_SNAPSHOTS.get(hwnd)
-    rev = _LAST_REVS.get(hwnd, 0)
-    if update_cache:
-        _REV_SEQ += 1
-        rev = _REV_SEQ
-        _LAST_HWND = hwnd
-        _LAST_REVS[hwnd] = rev
-        _LAST_SNAPSHOTS[hwnd] = sig_map
-        _LAST_ELEMENTS[hwnd] = elements
+    with _CACHE_LOCK:
+        previous = _CACHE.get(hwnd)
+        prev = previous.signatures if previous else None
+        rev = previous.rev if previous else 0
+        if update_cache:
+            _REV_SEQ += 1
+            rev = _REV_SEQ
+            _LAST_HWND = hwnd
+            _CACHE[hwnd] = _WindowSnapshot(rev, sig_map, elements)
+            _CACHE.move_to_end(hwnd)
+            if len(_CACHE) > _CACHE_LIMIT:
+                _CACHE.popitem(last=False)
 
     lines: list[str] = []
     partial_tag = " partial=True" if partial else ""
@@ -573,7 +584,8 @@ def register(mcp, *, get_desktop, get_analytics):
         else:
             t0 = time.perf_counter()
             hwnd, title, _ = resolve_window_hwnd(window)
-            _LAST_HWND = hwnd
+            with _CACHE_LOCK:
+                _LAST_HWND = hwnd
             region = get_window_capture_region(window) if want_shot else None
             dt_ms = (time.perf_counter() - t0) * 1000
             text_out = f"Window={title!r} hwnd={hwnd}\nElapsed={dt_ms:.0f}ms Region={region}"

@@ -1,68 +1,40 @@
-# Windows-MCP Custom
+# Windows MCP Personal
 
-**[下载最新版 Windows-MCP-Custom.zip](https://github.com/MythrynOS/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip)**　·　[校验值](https://github.com/MythrynOS/windows-mcp-custom/releases/latest)　·　[版本记录](https://github.com/MythrynOS/windows-mcp-custom/releases)　·　[AI 安装说明](AGENTS.md)　·　[English](#english)
+让支持 MCP 的 Windows 客户端查看窗口、识别中文控件，并按需执行桌面操作。个人发行版 **0.1.0**，基于 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 和 [Windows-MCP Custom](https://github.com/MythrynOS/windows-mcp-custom)。保留原作者及贡献者的 [MIT 许可](LICENSE.md) 和[来源记录](NOTICE.md)。
 
-Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，原作者 **Jeomon George**，增强版由 [@MythrynOS](https://github.com/MythrynOS) 维护。保留[原始 MIT 许可证](LICENSE.md)，详见[来源与改动](NOTICE.md)。
+## 第一次使用
 
-### 适合什么任务
+需要 Windows x64、[PowerShell 7](https://aka.ms/powershell) 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。解压到固定目录，在此目录打开终端。首次运行会联网下载 Python 和锁定的依赖。建议先试观察模式。
 
-假设你要从一个窗口读取设置，在另一个窗口修改表单，再回到原窗口验证。先用 `WindowState` 找到窗口和控件，让 `Batch` 一次执行连续且确定的动作。窗口失焦或界面变化时，重新观察后再决定下一步。
+~~~powershell
+.\Install.cmd --observe --check
+~~~
 
-| 能力 | 使用方式 |
+自检通过后，终端会列出工具和导出目录。将其中一份配置合并到客户端并重启连接。Codex 用 codex.toml，VS Code 用 vscode.mcp.json，Cursor 和 Claude Desktop 用 mcp.json。DSH 使用 dsh.cordis.patch.yml，保留原有授权限制。脚本不写入客户端。更换目录或模式后重新导出并替换旧条目。
+
+在客户端试试“只调用 WindowState 读取前台窗口，列出可见的按钮，不要截图”。窗口内容可能包含敏感信息，使用前请关闭不希望模型看到的窗口。
+
+| 运行命令 | 可用能力 |
 | --- | --- |
-| 窗口状态 | 按标题查找，优先完整匹配。可返回控件树增量、选中状态、控件编号和局部截图。 |
-| 批量操作 | 在同一次调用里查找文字、点击、输入、滚动、拖拽、读取和检查结果。支持 UI Automation 和 Windows 本地 OCR。 |
-| 出错恢复 | 支持焦点检查、过期编号检查和有界循环。收到 `[ESC_ABORT]` 后停止，不自动重放。 |
-| 客户端配置 | 为 DSH、Antigravity、Cursor、Claude Desktop、VS Code 和 Codex 等本机 stdio 客户端生成配置。 |
+| Install.cmd --observe --check | 查看窗口和显示器。WindowState 仍能读取文字、截取窗口。 |
+| Install.cmd --check | 当前权限，增加 Batch、点击、输入、截图、等待等操作。双击安装默认使用此模式，省略自检。 |
+| Install.cmd --admin | 显式选择管理员模式，连接时通过 gsudo 请求授权。只给可信客户端使用。 |
 
-## 安装
+所有模式均保留 ControlStatus。观察模式限制工具列表，不提供系统隔离。标准模式仍能借助键鼠操作其他应用。如果终端本身已提权，子进程会继承权限。管理员模式可能下载经校验的 gsudo，不支持 --check。自检使用本机 stdio 连接核对工具列表，不操作桌面。配置默认关闭匿名遥测。直接运行原生 serve 命令不套用以上限制。
 
-**从 1.0.1 起，默认配置会在连接时通过 gsudo 请求管理员权限。** 只给可信的本地客户端使用，授权后它可以控制管理员窗口。普通模式请运行 `Install.cmd --standard`。已有安装需要重新导出、替换对应条目并重连。
+## 三个版本有什么区别
 
-准备 Windows、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和 [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows)。首版在 Windows 11 x64 上测试。安装器使用锁文件和 Python 3.14，首次同步通常需要联网。找不到已安装的 gsudo 时，安装器会下载官方 2.6.1 便携版，核对 ZIP 和程序哈希、发布者签名后保存在当前用户的本地应用数据目录。
+| 项目 | 原版 0.9.1 | Custom 1.0.1 | Personal 0.1.0 |
+| --- | --- | --- | --- |
+| 核心工具 | 通用桌面、文件、进程和系统工具 | 增加 WindowState 和 Batch，支持窗口增量、本地 OCR、连续操作 | 保留 Custom 能力，提供观察和操作两套工具清单 |
+| 启动 | 原生 CLI 可筛选工具 | 默认请求管理员权限，可选普通模式 | 默认当前权限，管理员需明确指定 |
+| 配置 | 通用 MCP 服务 | 导出四种格式，旧入口还能写客户端 | 只导出，支持握手自检，独立名称 windows-mcp-personal |
+| 窗口缓存 | 无此扩展 | 按句柄持续保存 | 最多保存最近更新的 32 个窗口，淘汰后再读返回完整控件表 |
 
-1. 下载页面顶部的 ZIP，解压到固定目录。打开包含 `Install.cmd` 的文件夹。
-2. 双击 `Install.cmd`。它会创建项目虚拟环境，在本地生成配置片段，不改写客户端设置。也可在该目录用 PowerShell 7 运行下方命令。
-3. 备份客户端配置，只合并相应条目，重启连接。移动文件夹或换电脑时重新生成路径。
+通过 Git 核对的[原版基线](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d)是 [Custom 基线](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df)的祖先。Custom 多 16 个提交，src 和 tests 合计改动 22 个文件，新增 3925 行、删除 8 行。该比较只适用于这两个提交。
 
-```powershell
-.\custom\setup.ps1 -ExportClients .\client-config
-```
+## 操作提示
 
-| 客户端 | 选用文件 | 合并位置 |
-| --- | --- | --- |
-| DSH + dsh-windows-mcp | `dsh.cordis.patch.yml` | 活动 profile 的 `cordis.patch.yml` 中已有的 `windows-mcp-bridge`，保留原有授权限制 |
-| Antigravity、Cursor、Claude Desktop | `mcp.json` | `mcpServers` |
-| VS Code | `vscode.mcp.json` | `servers` |
-| Codex | `codex.toml` | `mcp_servers.windows-mcp` |
+先用 WindowState 确认标题和控件，再用 Batch 操作。窗口变化、索引失效时重新读取。收到 ESC_ABORT 立即停止，避免自动重试。开始菜单和任务栏可能忽略模拟拖拽。Drag is not supported on XAML shell surfaces such as Start menu tiles and pinned taskbar buttons.
 
-导出目录需为新目录。已安装依赖时可追加 `-SkipInstall`。只支持 HTTP/SSE 的客户端不能直接使用这些本机配置。更多选项见[客户端说明](custom/README.md)。
-
-## 第一次连接
-
-先调用 `tools/list`，确认能看到 `WindowState` 和 `Batch`。然后用 `WindowState` 读取一个已打开窗口。以下参数只请求窗口信息，请把示例标题换成你实际看到的完整标题。
-
-```json
-{"window":"无标题 - 记事本","include_text":false,"include_screenshot":false}
-```
-
-确认标题和句柄正确后再操作。控件树为空时可以请求截图。坐标按物理屏幕像素计算。示例和参数见[操作参考](custom/skill/windows-desktop-fast/SKILL.md)。
-
-## 拖拽限制
-
-开始菜单磁贴、任务栏固定按钮等 Windows XAML 外壳控件可能忽略模拟拖拽。请先检查结果，避免在未生效时反复尝试。
-
-## 权限和隐私
-
-- 默认由 Windows-MCP 单独申请管理员权限，系统提示由本人核对并确认。拒绝授权或启动失败时请检查配置，避免客户端反复重试。受限宿主可能阻止提升，详见[管理员模式](custom/README.md#管理员模式)。
-- 这是对真实桌面的控制。工具列表限制不构成安全隔离。只连接可信客户端，不要让多个智能体同时操作同一桌面。快速配置关闭了额外的桌面控制协调层，执行 Batch 时可按 Esc 急停。
-- 截图和界面文本可能传给所连接的模型。本地配方会保存步骤，避免写入密码或令牌。出现权限不明、窗口歧义或确认对话框时先暂停。
-- 这里发布的是带安装脚本的源码包。仓库中的上游包名与版本号用于依赖兼容。直接从 PyPI 安装 `windows-mcp` 不能获得本仓库的定制功能。
-
-## English
-
-[Download the latest Windows-MCP Custom ZIP](https://github.com/MythrynOS/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip). This independent edition by **MythrynOS** builds on **Jeomon George’s [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)** under the [MIT license](LICENSE.md). It adds window-scoped state, batched desktop actions, local OCR and configuration export.
-
-Extract the archive to a stable path on Windows. Install uv and PowerShell 7, run `Install.cmd`, then merge the matching snippet from the generated folder into your local stdio client. Check that `tools/list` includes `WindowState` and `Batch`. Only connect trusted clients. Desktop input has real effects and screenshots may be sent to your model. Starting with 1.0.1, generated profiles request administrator access through gsudo when connecting. Setup downloads and verifies gsudo 2.6.1 if needed. Approve Windows prompts yourself. Use `Install.cmd --standard` to inherit client permissions instead. Regenerate and merge the entry to update older installations.
-
-Drag is not supported on XAML shell surfaces such as Start menu tiles and pinned taskbar buttons. Check the result before continuing.
+更多信息见[本机设置与发布](custom/README.md)和[操作示例](custom/skill/windows-desktop-fast/SKILL.md)。

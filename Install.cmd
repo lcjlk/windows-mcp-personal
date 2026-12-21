@@ -2,21 +2,28 @@
 setlocal
 pushd "%~dp0" || exit /b 1
 set "mode="
+set "check="
 set "pauseAfter=1"
 :options
 if "%~1"=="" goto :ready
 if /I "%~1"=="--standard" (
-  set "mode=-StandardDesktop"
+  set "mode=%mode% -StandardDesktop"
+) else if /I "%~1"=="--observe" (
+  set "mode=%mode% -Observe"
+) else if /I "%~1"=="--admin" (
+  set "mode=%mode% -AdminDesktop"
+) else if /I "%~1"=="--check" (
+  set "check=-Check"
 ) else if /I "%~1"=="--no-pause" (
   set "pauseAfter=0"
 ) else (
-  echo Usage: Install.cmd [--standard] [--no-pause]
+  echo Usage: Install.cmd [--standard ^| --observe ^| --admin] [--check] [--no-pause]
   goto :fail
 )
 shift
 goto :options
 :ready
-if not defined mode echo Default: request administrator access via signed gsudo on connection. Use --standard for current permissions.
+echo Windows MCP Personal - current permissions unless --admin is specified.
 where.exe uv.exe >nul 2>&1 || (
   echo Install uv first: https://docs.astral.sh/uv/
   goto :fail
@@ -27,7 +34,7 @@ where.exe pwsh.exe >nul 2>&1 || (
 )
 set "target=client-config"
 if exist "%target%" set "target=client-config-%RANDOM%-%RANDOM%"
-pwsh.exe -NoProfile -NonInteractive -File ".\custom\setup.ps1" -ExportClients "%target%" %mode%
+pwsh.exe -NoProfile -NonInteractive -File ".\custom\setup.ps1" -ExportClients "%target%" %mode% %check%
 if errorlevel 1 goto :fail
 echo Config snippets are ready in "%CD%\%target%".
 echo Merge only the entry you need. No client settings were changed.

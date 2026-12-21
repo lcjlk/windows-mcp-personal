@@ -1,42 +1,27 @@
-[Windows-MCP Custom · 最新安装包 / Latest ZIP](https://github.com/MythrynOS/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip) · [使用说明 / Guide](../README.md) · [Credits](../NOTICE.md)
+# 本机设置与发布
 
-# 多客户端桌面配置
+用 settings.local.json 覆盖同目录的 settings.json，例如以下内容可额外关闭两个工具。排除项叠加生效，所有候选工具被排除时导出失败。仅白名单内的环境变量会写入配置。
 
-每台 Windows 电脑在本地生成配置。以下命令从仓库根目录执行，选择一个新的导出目录。使用 -ExportClients 时只准备运行环境和导出配置，不写入 Antigravity、DSH 或其他客户端。已有环境可追加 -SkipInstall。
-
-~~~powershell
-# 默认在连接时申请管理员权限
-.\custom\setup.ps1 -ExportClients .\local-admin
-
-# 继承客户端当前权限，无需 gsudo
-.\custom\setup.ps1 -ExportClients .\local-standard -StandardDesktop
-
-# 指定已有的 gsudo。旧参数 -AdminDesktop 仍可使用
-.\custom\setup.ps1 -ExportClients .\local-explicit -AdminDesktop -GsudoPath 'C:\Tools\gsudo.exe'
+~~~json
+{"language":"zh-CN","excludeTools":["Screenshot","Shortcut"]}
 ~~~
 
-## 管理员模式
+从项目根目录运行以下命令进行开发验证。需要 uv、Git 和 PowerShell 7。
 
-默认通过 [gsudo](https://github.com/gerardog/gsudo/releases/tag/v2.6.1) 请求管理员权限。请使用 PowerShell 7 和只有可信用户能修改的本机目录。先检查 -GsudoPath 指定的文件或 PATH 中的 gsudo.exe 并核验发布者签名。没有现成程序时从官方 GitHub 下载 2.6.1 便携 ZIP，核对 ZIP 与对应架构程序的 SHA-256 及签名，缓存到 %LOCALAPPDATA%\Windows-MCP-Custom\gsudo\2.6.1 下。校验失败时停止。离线环境可提前准备好官方签名程序。安装器不启动 gsudo，不启用权限缓存，不修改 UAC。
+~~~powershell
+uv sync --locked --extra dev
+uv run --locked --extra dev pytest -q
+.\custom\setup.ps1 -SkipInstall -Observe -Check -ExportClients client-config-observe
+~~~
 
-双击 Install.cmd 生成管理员配置。运行 Install.cmd --standard 可生成普通配置，此时服务器继承宿主分配的权限。重新生成后须替换已有的 Windows-MCP 条目并重连，旧条目不会自动变更。
+## GitHub 发布
 
-| 片段 | 合并位置 |
-| --- | --- |
-| mcp.json | Antigravity、Cursor、Claude Desktop 等使用 mcpServers 的客户端 |
-| vscode.mcp.json | VS Code 的 servers 条目 |
-| codex.toml | Codex 的 mcp_servers.windows-mcp 段 |
-| dsh.cordis.patch.yml | 已装 dsh-windows-mcp 的 DSH，在活动 profile 的 cordis.patch.yml 找到 windows-mcp-bridge，按原缩进合并到该行，不重复增加同名桥。原桥有 name 或其他限制时保留。插件更新可能重写此行。 |
+在自己的 GitHub 账号下新建空仓库。用实际仓库 URL 替换下面的占位符。保留历史、LICENSE.md 和 NOTICE.md。不要把虚拟环境、客户端片段或本机配置加入 Git。
 
-备份已有配置，只合并一个条目。不要把带本机绝对路径的文件发给其他用户。保留客户端自身的工具许可与桌面授权。DSH 已禁用的桥应由用户决定是否启用。管理员配置在每次启动服务器时正常请求提升权限，UAC 或管理员凭据由本人确认，取消后停止。DSH 片段关闭自动重连以免重复弹窗，其他客户端请按需设置启动超时与重连。恢复普通模式时替换为普通片段，结束旧连接并重启客户端。
+~~~powershell
+git remote add origin https://github.com/YOUR-NAME/windows-mcp-personal.git
+git push -u origin main
+python scripts/build_custom_release.py dist/0.1.0
+~~~
 
-这四份片段均面向允许启动本机 stdio 子进程的客户端。仅 HTTP/SSE、远程沙盒、WSL 或云端客户端不能直接使用。没有开放网络端口或设置自启动。受限客户端可能禁止申请管理员权限。DSH 普通配置使用独立临时目录，能启动不代表能控制桌面。遇到 SetCursorPos、[UIPI] 或授权被拒时停止重试，检查宿主是否允许本地进程进行桌面操作。使用 gsudo 默认通信模式，避免强制 --piped，本机实测后者在初始化时超时。
-
-导出器只列入桌面操作工具，保留 WindowState、Batch、键盘鼠标和截图，ControlStatus 由服务自动提供。不直接开放 App、PowerShell、FileSystem、Registry、Process。工具筛选不构成安全隔离，Batch 与键鼠仍能操作管理员桌面。只用可信仓库、插件和客户端，避免多个客户端同时控制桌面。若不需要控制高权限窗口，优先普通模式。使用后断开 MCP，操作中按 Esc 急停。
-
-验收时先查 tools/list，再用 WindowState 读取已知管理员窗口的完整标题。出现 [UIPI] 或 [ACCESS_UNKNOWN] 时检查客户端实际调用的路径与进程权限。不要仅凭工具能列出或截图可见判断输入已成功。
-
-
-## 其他安装选项
-
-直接调用 setup.ps1 且省略 -ExportClients 时会沿用旧模式，写入 Antigravity 配置和技能，默认也申请管理员权限。只使用导出片段时请保留 -ExportClients。已有虚拟环境可直接运行 export-clients.ps1 并指定 -OutputDir。开发者同步脚本 sync-upstream.ps1 仅限维护者在 Git 工作区使用。
+打包脚本只读取 HEAD 中的发行文件。把 ZIP 和 SHA256SUMS.txt 一起附到 GitHub Release。下载后可用 Get-FileHash 验证 SHA256。源码仓库有测试和 CI，安装包只含运行所需的源码、安装器和说明。发行版本见 VERSION。保留的 Python 包名、元数据及注册表清单属于上游兼容信息，请勿用上游身份发布到 PyPI 或 MCP Registry。
