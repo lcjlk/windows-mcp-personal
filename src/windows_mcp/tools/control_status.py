@@ -1,4 +1,4 @@
-"""Read-only MCP control ownership status tool."""
+"""Human takeover and independent cross-process desktop queue status."""
 
 from mcp.types import ToolAnnotations
 
@@ -22,6 +22,9 @@ def register(mcp, *, get_desktop, get_analytics):
         controller = get_controller()
         status = controller.release() if release else controller.status()
         worker = uia_worker_status()
+        from windows_mcp.desktop import operation_queue
+        if operation_queue.enabled:
+            status = {**status, "desktop_queue": operation_queue.shared().status()}
         return {
             **status,
             "ui_busy": worker["busy"],

@@ -8,7 +8,7 @@ import time
 import win32api
 import win32gui as gui
 
-from windows_mcp.desktop import ai_client
+from windows_mcp.desktop import ai_client, operation_queue
 from windows_mcp.desktop.window_access import identity, input_warning
 from windows_mcp.infrastructure import activity
 
@@ -75,11 +75,13 @@ def cancel_pending():
             _pending = None
 
 
-def _wait_for_client(client, stop):
+def _wait_for_client(client, stop, order=None):
     """No task, tool arguments or replay callback are retained."""
     global _pending
     try:
         while not stop.wait(0.15):
+            if order is not None and operation_queue.shared().superseded(order):
+                return
             if ctypes.windll.user32.GetAsyncKeyState(27) & 0x8001:
                 return
             if gui.GetForegroundWindow() == client.hwnd or not gui.IsWindow(client.hwnd):
@@ -93,6 +95,13 @@ def _wait_for_client(client, stop):
                     return
                 if not idle():
                     continue
+                if order is not None:
+                    # Do not steal focus from another client's newer operation.
+                    with operation_queue.shared().turn(expected=order):
+                        if idle() and ai_client.Client.read(client.hwnd) == client:
+                            if not activate(client.hwnd) and idle():
+                                gui.FlashWindow(client.hwnd, True)
+                    return
                 if not activate(client.hwnd):
                     if not idle():
                         continue
@@ -115,7 +124,7 @@ def defer_return(client):
             _pending.set()
         _pending = stop
     threading.Thread(
-        target=_wait_for_client, args=(client, stop), daemon=True, name="MCP delayed return"
+        target=_wait_for_client, args=(client, stop, operation_queue.ticket()), daemon=True, name="MCP delayed return"
     ).start()
 
 
@@ -250,12 +259,14 @@ class Session:
                 return report
         elif not self.should_return:
             return report
+        if operation_queue.superseded():
+            return report + "\n[RETURN_SKIPPED] 已有其他桌面操作排队。"
         c = self.client
         if not c:
             return report + "\n[RETURN_SKIPPED] 未唯一识别客户端。"
         try:
             self._settle()
-            if activity.cancelled() or self.guard.pressed():
+            if activity.cancelled() or self.guard.pressed() or operation_queue.superseded():
                 return report
             if ai_client.Client.read(c.hwnd) != c:
                 return report + "\n[RETURN_SKIPPED] 客户端窗口已变化。"

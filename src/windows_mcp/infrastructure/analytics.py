@@ -4,7 +4,7 @@ from windows_mcp.infrastructure.config import CONFIG_DIR
 from windows_mcp.infrastructure.thread_affinity import run_uia_affine
 from uuid_extensions import uuid7str
 from fastmcp import Context
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 import inspect
 import threading
@@ -196,17 +196,24 @@ def with_analytics(
             except Exception:
                 pass
 
-            if tool_name in {"Click-Tool", "Type-Tool", "Scroll-Tool", "Move-Tool", "Shortcut-Tool", "Batch-Tool", "App-Tool"}:
+            from windows_mcp.desktop import operation_queue
+            queued = operation_queue.enabled and tool_name in operation_queue.WRITES
+            if not queued and tool_name in operation_queue.WRITES:
                 from windows_mcp.desktop.focus_recovery import cancel_pending
                 cancel_pending()
-            token = activity.begin(tool_name)
+            token = None if queued else activity.begin(tool_name)
             host_token = activity.client_name.set(client_data.get("client_name") or "")
             cancel = threading.Event()
             cancel_token = activity.cancel_flag.set(cancel)
             completed = False
             result = None
             try:
-                if inspect.iscoroutinefunction(func):
+                if queued:
+                    if inspect.iscoroutinefunction(func):
+                        raise RuntimeError("Queued desktop operations require a synchronous worker")
+                    job = partial(operation_queue.run, tool_name, func, *args, **kwargs)
+                    result = await (asyncio.to_thread(job) if run_sync_in_thread else run_uia_affine(job))
+                elif inspect.iscoroutinefunction(func):
                     result = await func(*args, **kwargs)
                 elif run_sync_in_thread:
                     # Generic synchronous work stays off the MCP event loop.

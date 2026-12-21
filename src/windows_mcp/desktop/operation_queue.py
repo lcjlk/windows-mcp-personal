@@ -1,0 +1,253 @@
+"""FIFO desktop turns shared by Personal servers in one Windows login session.
+
+A named mutex protects only metadata. Every live ticket owns a kernel event,
+held exclusively by the worker executing the call. Windows drops that handle
+on crash. Nothing here stores a window title, request arguments or results.
+"""
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import cache
+import mmap
+import os
+import struct
+import time
+
+import win32api
+import win32con
+import win32event as event
+import win32gui
+
+from windows_mcp.infrastructure import activity
+
+WRITES = frozenset(
+    {
+        "Batch-Tool",
+        "Click-Tool",
+        "Type-Tool",
+        "Move-Tool",
+        "Scroll-Tool",
+        "Shortcut-Tool",
+        "App-Tool",
+        "Clipboard-Tool",
+        "Multi-Edit-Tool",
+        "Multi-Select-Tool",
+    }
+)
+CLIENTS = (
+    "MCP",
+    "codex",
+    "deepseek",
+    "vscode",
+    "antigravity",
+    "claude",
+    "chatgpt",
+    "cursor",
+    "gemini",
+)
+_LIMIT = 64
+_ROW = struct.Struct("<QII")  # order, pid, client index
+_HEADER = struct.Struct("<QQQ")  # last issued, last aborted, current owner
+_current = ContextVar("desktop_ticket", default=None)
+enabled = False
+
+
+class QueueError(RuntimeError):
+    pass
+
+
+def _client():
+    from windows_mcp.desktop.ai_client import family
+
+    tag = family(os.getenv("WINDOWS_MCP_CLIENT", "")) or family(activity.client_name.get())
+    if not tag:
+        import psutil
+        from windows_mcp.desktop.ai_client import _DESKTOP
+
+        try:
+            for parent in psutil.Process().parents():
+                tag = _DESKTOP.get(parent.name().lower())
+                if tag:
+                    break
+        except psutil.Error:
+            pass
+    return CLIENTS.index(tag) if tag in CLIENTS else 0
+
+
+class Queue:
+    def __init__(self, name):
+        self.name = name
+        self.gate = event.CreateMutex(None, False, name + ".gate")
+        self.data = mmap.mmap(-1, _HEADER.size + _LIMIT * _ROW.size, tagname=name + ".data")
+
+    @contextmanager
+    def locked(self):
+        state = event.WaitForSingleObject(self.gate, 1500)
+        if state not in (event.WAIT_OBJECT_0, event.WAIT_ABANDONED):
+            raise QueueError("[QUEUE_BUSY] Desktop queue unavailable. No input sent.")
+        try:
+            yield
+        finally:
+            event.ReleaseMutex(self.gate)
+
+    def _name(self, order):
+        return f"{self.name}.ticket.{order}"
+
+    def _live(self):
+        # Always called inside locked(). Probe handles must close before unlocking.
+        live = []
+        for slot in range(_LIMIT):
+            offset = _HEADER.size + _ROW.size * slot
+            order, pid, client = _ROW.unpack_from(self.data, offset)
+            if not order:
+                continue
+            try:
+                probe = event.OpenEvent(win32con.SYNCHRONIZE, False, self._name(order))
+            except win32api.error as exc:
+                if exc.winerror != 2:  # only ERROR_FILE_NOT_FOUND proves death
+                    raise
+                _ROW.pack_into(self.data, offset, 0, 0, 0)
+            else:
+                probe.Close()
+                live.append((order, slot, pid, client))
+        return sorted(live)
+
+    def status(self, pid=None):
+        if pid is None:
+            pid = os.getpid()
+        with self.locked():
+            live = self._live()
+            _, _, owner = _HEADER.unpack_from(self.data)
+        active = bool(live) and live[0][0] == owner
+        return {
+            "policy": "fifo",
+            "active": CLIENTS[live[0][3]] if active else None,
+            "waiting": len(live) - int(active),
+            "this_server": next((i for i, row in enumerate(live, 1) if row[2] == pid), 0),
+        }
+
+    def superseded(self, order):
+        with self.locked():
+            return _HEADER.unpack_from(self.data)[0] != order
+
+    def abort_waiters(self):
+        with self.locked():
+            last, _, owner = _HEADER.unpack_from(self.data)
+            _HEADER.pack_into(self.data, 0, last, last, owner)
+
+    def _register(self, expected):
+        client = _client()
+        with self.locked():
+            live = self._live()
+            last, aborted, owner = _HEADER.unpack_from(self.data)
+            if expected is not None and (last != expected or live or expected <= aborted):
+                raise QueueError("Superseded delayed return")
+            if len(live) >= _LIMIT:
+                raise QueueError("[QUEUE_FULL] No input sent.")
+            used = {row[1] for row in live}
+            slot = next(i for i in range(_LIMIT) if i not in used)
+            order = last + 1
+            handle = event.CreateEvent(None, True, False, self._name(order))
+            _HEADER.pack_into(self.data, 0, order, aborted, owner)
+            _ROW.pack_into(self.data, _HEADER.size + slot * _ROW.size, order, os.getpid(), client)
+            return order, handle, bool(live)
+
+    @contextmanager
+    def turn(self, *, timeout=45, expected=None, target=None):
+        deadline = time.monotonic() + timeout
+        order, handle, queued = self._register(expected)
+        try:
+            original = target() if queued and target else None
+            while True:
+                if activity.cancelled():
+                    raise QueueError("[CANCELLED] No input sent.")
+                if win32api.GetAsyncKeyState(27) & 0x8000:
+                    self.abort_waiters()
+                with self.locked():
+                    last, aborted, _ = _HEADER.unpack_from(self.data)
+                    if order <= aborted:
+                        raise QueueError("[ESC_ABORT] Desktop queue stopped.")
+                    if time.monotonic() >= deadline:
+                        raise QueueError("[QUEUE_TIMEOUT] No input sent.")
+                    if self._live()[0][0] == order:
+                        _HEADER.pack_into(self.data, 0, last, aborted, order)
+                        break
+                time.sleep(0.05)
+            if activity.cancelled():
+                raise QueueError("[CANCELLED] No input sent.")
+            if queued and target and (not original or original != target()):
+                raise QueueError("[TARGET_CHANGED] 排队期间目标已变化，请重新读取窗口。")
+            if activity.cancelled():
+                raise QueueError("[CANCELLED] No input sent.")
+            token = _current.set(order)
+            try:
+                yield
+            finally:
+                _current.reset(token)
+        finally:
+            # Even when asyncio cancels its future, only the worker releases its turn.
+            handle.Close()
+
+
+@cache
+def shared():
+    return Queue(r"Local\WindowsMCP.Personal.Desktop.v1")
+
+
+def ticket():
+    return _current.get()
+
+
+def superseded():
+    order = ticket()
+    return order is not None and shared().superseded(order)
+
+
+def aborted():
+    order = ticket()
+    if order is None:
+        return False
+    queue = shared()
+    with queue.locked():
+        return order <= _HEADER.unpack_from(queue.data)[1]
+
+
+def _target(tool, kwargs):
+    from windows_mcp.desktop.focus_recovery import window_key
+
+    try:
+        hwnd = win32gui.GetForegroundWindow()
+        if tool == "Batch-Tool":
+            from windows_mcp.tools.batch import _parse_expect_windows, find_matching_windows
+
+            patterns = _parse_expect_windows(kwargs.get("expect_window") or kwargs.get("window"))
+            if patterns:
+                found = find_matching_windows("|".join(patterns))
+                if len(found) != 1:
+                    return None
+                hwnd = found[0]["hwnd"]
+        return window_key(hwnd) if hwnd else None
+    except RuntimeError:
+        return None
+
+
+def run(tool, func, *args, **kwargs):
+    from windows_mcp.desktop.focus_recovery import cancel_pending
+
+    try:
+        timeout = max(1, min(90, int(os.getenv("WINDOWS_MCP_QUEUE_TIMEOUT", "45"))))
+    except ValueError:
+        timeout = 45
+    with shared().turn(timeout=timeout, target=lambda: _target(tool, kwargs)):
+        cancel_pending()
+        token = activity.begin(tool)
+        result = None
+        completed = False
+        try:
+            result = func(*args, **kwargs)
+            if isinstance(result, str) and result.startswith("[ESC_ABORT]"):
+                shared().abort_waiters()
+            completed = True
+            return result
+        finally:
+            activity.finish(token, result, failed=not completed)

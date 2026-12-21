@@ -86,6 +86,23 @@ def test_custom_tool_policy_and_duplicates(entry):
         plan(data, entry)
 
 
+def test_queue_upgrade_preserves_client_and_other_settings(entry):
+    _, data = plan(b"- id: agent-default-model\n  config: {provider: trae}\n", entry)
+    entry["config"]["env"]["WINDOWS_MCP_QUEUE_TIMEOUT"] = "45"
+    action, updated = plan(data, entry)
+    assert action == "upgrade queue"
+    assert (
+        b"".join(
+            line for line in updated.splitlines(True) if b"WINDOWS_MCP_QUEUE_TIMEOUT" not in line
+        )
+        == data
+    )
+    assert plan(updated, entry) == ("unchanged", updated)
+    entry["config"]["env"]["WINDOWS_MCP_QUEUE_TIMEOUT"] = "90"
+    with pytest.raises(ProfileError):
+        plan(data, entry)
+
+
 def test_concurrent_write(tmp_path, entry):
     path = tmp_path / "cordis.patch.yml"
     path.write_bytes(b"- id: concurrent\n")

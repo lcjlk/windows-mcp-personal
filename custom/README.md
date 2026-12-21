@@ -2,6 +2,10 @@
 
 ## DSH Desktop 0.3.x
 
+从 0.6.0 起，`upgrade queue` 表示给已有的标准模板补上 45 秒排队超时，可同时更新程序路径，保留其他设置。使用 `ControlStatus` 查看 `desktop_queue`。如果同一台电脑有旧版服务，请重启对应客户端。
+
+In 0.6.0 or later, `upgrade queue` adds the 45-second queue timeout to a matching older profile and can update the install path at the same time. Restart clients using older servers and check `desktop_queue` in `ControlStatus`.
+
 如果系统拒绝运行脚本，或 uv 报 `Access denied`，先核实使用的是可信来源的安装包、允许本地脚本的环境和当前用户可写的安装目录。便携工具也可能受所在目录限制。不要为了安装而关闭安全策略或使用管理员权限。
 
 If scripts are blocked or uv reports access denied, verify the package source, use a location where local scripts are permitted and check that the tool can write to the install folder. Portable tools can have location-specific restrictions. Keep machine security policies and normal user privileges in place.

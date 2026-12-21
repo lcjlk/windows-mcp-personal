@@ -74,7 +74,7 @@ def check_conflicts(obj):
 
 
 def plan(original, entry):
-    """Allow new registrations or a path-only upgrade of our own known template."""
+    """Allow new registrations, path changes and the default queue timeout on known templates."""
     text = original.decode("utf-8-sig")
     rows = parse(text)
     matches = []
@@ -112,6 +112,15 @@ def plan(original, entry):
         old = Path(cfg["cwd"])
         command = old / ".venv" / "Scripts" / "windows-mcp.exe"
         paths = {key: entry["config"][key] for key in ("command", "cwd")}
+        env = cfg.get("env")
+        setting = "WINDOWS_MCP_QUEUE_TIMEOUT"
+        upgrade = (
+            isinstance(env, dict)
+            and setting not in env
+            and entry["config"]["env"].get(setting) == "45"
+        )
+        if upgrade:
+            paths["env"] = env | {setting: "45"}
         candidate = current | {"config": cfg | paths}
         if (
             not old.is_absolute()
@@ -123,7 +132,7 @@ def plan(original, entry):
                 "Different mode, tools or custom settings. Preserve them and merge manually."
             )
 
-        # Replace two scalar ranges only, preserving comments, order, quotes elsewhere and credentials.
+        # Edit only known fields, preserving comments, order, quotes elsewhere and credentials.
         def field(mapping, key):
             return next(v for k, v in mapping.value if k.value == key)
 
@@ -131,7 +140,15 @@ def plan(original, entry):
         item = field(doc.value[i], "insert").value[j]
         config = field(item, "config")
         edits = []
+        if upgrade:
+            mapping = field(config, "env")
+            if mapping.flow_style or not mapping.value:
+                raise ProfileError("Review inline environment settings manually.")
+            mark = mapping.value[0][0].start_mark
+            edits.append((mark.index, mark.index, f'{setting}: "45"{newline}' + " " * mark.column))
         for key in ("cwd", "command"):
+            if cfg[key] == entry["config"][key]:
+                continue
             node = field(config, key)
             if node.style not in (None, "'", '"'):
                 raise ProfileError("Cannot safely edit multiline paths.")
@@ -146,7 +163,7 @@ def plan(original, entry):
         for start, end, value in sorted(edits, reverse=True):
             result = result[:start] + value + result[end:]
         rows[i]["insert"][j] = entry
-        action = "switch path"
+        action = "upgrade queue" if upgrade else "switch path"
     if parse(result) != rows:
         raise ProfileError("Profile verification failed. No changes written.")
     encoding = "utf-8-sig" if original.startswith(b"\xef\xbb\xbf") else "utf-8"

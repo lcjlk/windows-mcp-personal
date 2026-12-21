@@ -3,6 +3,7 @@ import ctypes as ct
 from ctypes import wintypes as wt
 from functools import lru_cache
 import json
+import os
 import queue
 import sys
 import threading
@@ -12,6 +13,7 @@ import win32gui as gui
 from PIL import Image, ImageDraw, ImageFont
 
 from windows_mcp.desktop.flash_overlay import _push_bitmap
+from windows_mcp.desktop import operation_queue
 from windows_mcp.desktop.overlay_bitmap import premultiplied_bgra
 
 STATUS = {"running": "正在操作电脑", "done": "操作完成", "paused": "已暂停",
@@ -28,7 +30,7 @@ def font(size, bold):
     return ImageFont.load_default(size)
 
 
-def render(scale, label, completed, total, status):
+def render(scale, label, completed, total, status, caption="MCP  /  PERSONAL"):
     def px(n):
         return round(n * scale)
 
@@ -51,7 +53,7 @@ def render(scale, label, completed, total, status):
     box(1, 1, 410, 76, 16, "#14202c")
     box(17, 16, 25, 24, 4, color)
     text(34, 20, "操作已暂停" if waiting else STATUS[status], 12, color, bold=True)
-    text(394, 20, "MCP  /  PERSONAL", 10, "#9bafc3", "rm", True)
+    text(394, 20, caption, 11, "#9bafc3", "rm", True)
     text(17, 44, label, 16, "#f6f9fc", bold=True)
     if total:
         note = f"已完成 {completed}/{total} 步   {completed * 100 // total}%"
@@ -104,6 +106,11 @@ def main():
     active = {}
     current = None
     hide_at = 0
+    # A venv launcher may sit between the actual worker and this overlay.
+    parent = int(sys.argv[1]) if len(sys.argv) > 1 else os.getppid()
+    caption = ""
+    suppressed = False
+    refresh = 0
     while gui.IsWindow(hwnd) and not gui.PumpWaitingMessages():
         old = current
         busy = current and not current[3] and current[4] == "running"
@@ -132,11 +139,33 @@ def main():
         if marker_until and time.monotonic() > marker_until:
             gui.ShowWindow(marker, 0)
             marker_until = 0
-        if current and (current != old or busy):
-            image = render(scale, *current[1:])
+        if not current:
+            continue
+        previous_caption = caption
+        if current != old or time.monotonic() >= refresh:
+            refresh = time.monotonic() + 0.2
+            caption = "MCP  /  PERSONAL"
+            try:
+                info = operation_queue.shared().status(parent)
+                if info["active"] and info["this_server"] != 1:
+                    gui.ShowWindow(hwnd, 0)
+                    gui.ShowWindow(marker, 0)
+                    suppressed = True
+                    continue
+                if info["active"]:
+                    caption = info["active"].upper()
+                    if info["waiting"]:
+                        caption += f"   ·   {info['waiting']} 个操作排队中"
+            except Exception:
+                pass
+        elif suppressed:
+            continue
+        if current != old or busy or caption != previous_caption or suppressed:
+            image = render(scale, *current[1:], caption=caption)
             _push_bitmap(hwnd, x, y, *image.size, premultiplied_bgra(image, 1))
-            if not old:
+            if not old or suppressed:
                 gui.SetWindowPos(hwnd, -1, x, y, *image.size, 0x0050)
+                suppressed = False
     if gui.IsWindow(marker):
         gui.DestroyWindow(marker)
     if gui.IsWindow(hwnd):

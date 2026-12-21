@@ -2,7 +2,7 @@
 
 [简体中文](#zh) · [English](#en) · [Download ZIP](https://github.com/lcjlk/windows-mcp-personal/releases/latest/download/Windows-MCP-Personal.zip) · [Releases](https://github.com/lcjlk/windows-mcp-personal/releases/latest) · [CI](https://github.com/lcjlk/windows-mcp-personal/actions/workflows/release.yml)
 
-**Windows x64 · Local MCP over stdio · v0.5.1**
+**Windows x64 · Local MCP over stdio · v0.6.0**
 
 <a id="zh"></a>
 
@@ -11,6 +11,12 @@
 让 AI 在 Windows 上查看控件、填写表单、操作应用。**默认不移动你的鼠标**，屏幕顶部显示当前动作和批次进度。切到别的窗口时，绑定目标的批次会在下一步前暂停。精简回执默认开启。
 
 [版本对比](#compare-zh) · [安装](#install-zh) · [接入客户端](#clients-zh) · [实测与排错](#test-zh) · [署名与许可](#credits)
+
+### 多个客户端共用桌面
+
+从 0.6.0 起，同一 Windows 登录会话内的 Personal stdio 进程默认按先后顺序排队。每次点击、输入、快捷键或整次 `Batch` 独占一轮，连续操作应合并到一个绑定唯一窗口的批次。不同调用之间会交接，模型思考期间不会长期占用桌面。观察、截图、状态查询无需排队。只有使用新版服务的客户端参与，旧进程需重启，其他软件和物理鼠标不受锁限制。
+
+顶部进度窗显示当前客户端和等待数。`ControlStatus` 的 `desktop_queue` 返回当前执行方、等待数和本进程排位（0 表示未排队）。顶层 `state: disabled` 只表示人机接管协调关闭。等待由本机处理，无需模型轮询。排队默认最多 45 秒，可在各客户端的环境变量中设置 `WINDOWS_MCP_QUEUE_TIMEOUT`（1–90 秒，给实际执行留出客户端超时时间）。超时或目标变化时不执行过期操作。按 Esc 急停，遇 `ESC_ABORT` 立即停止。进程退出会释放队列位置，新的操作会取消较早的延迟返回。
 
 <a id="compare-zh"></a>
 
@@ -178,6 +184,12 @@ ChatGPT 网页的远程 MCP 连接器无法直接运行本机 EXE。不要把桌
 Let an AI client inspect Windows controls, fill forms and operate apps. **The default profile leaves your physical pointer in place.** A click-through strip shows the current action and batch progress. If you switch away, a window-bound batch pauses before the next step. Compact replies are on by default.
 
 [Compare editions](#compare-en) · [Install](#install-en) · [Connect a client](#clients-en) · [Test and troubleshoot](#test-en) · [Credits](#credits)
+
+### Sharing the desktop across clients
+
+Starting with 0.6.0, Personal stdio servers in the same Windows login session queue desktop input in arrival order. Each click, keystroke or entire `Batch` takes one turn. Group related steps into a single window-bound batch. Separate calls can interleave while models think. Observation, screenshots and status queries can proceed independently. Restart older servers to participate. Physical input and unrelated programs remain outside this queue.
+
+The progress strip shows the active client and waiting count. `ControlStatus.desktop_queue` reports the active client, number waiting and this server's first position (0 if absent). Top-level `state: disabled` refers only to human takeover coordination. No model polling is needed. The default queue timeout is 45 seconds. Set `WINDOWS_MCP_QUEUE_TIMEOUT` to 1–90 seconds, leaving time for execution within the client timeout. Expired requests and changed targets are rejected. Stop on Esc or `ESC_ABORT`. Process exit releases its tickets. Newer operations supersede stale delayed focus returns.
 
 <a id="compare-en"></a>
 

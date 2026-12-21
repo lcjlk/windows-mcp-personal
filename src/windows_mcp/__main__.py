@@ -590,7 +590,12 @@ def _run_server(
         asyncio.run(text_language.apply(mcp, text))
     match transport:
         case Transport.STDIO.value:
-            mcp.run(transport=Transport.STDIO.value, show_banner=False)
+            from windows_mcp.desktop import operation_queue
+            operation_queue.enabled = True
+            try:
+                mcp.run(transport=Transport.STDIO.value, show_banner=False)
+            finally:
+                operation_queue.enabled = False
         case Transport.SSE.value | Transport.STREAMABLE_HTTP.value:
             uvicorn_config: dict = {}
             if ssl_certfile and ssl_keyfile:

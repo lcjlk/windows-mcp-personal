@@ -3,6 +3,7 @@
   "excludeTools": [],
   "env": {
     "WINDOWS_MCP_CLIENT": "auto",
+    "WINDOWS_MCP_QUEUE_TIMEOUT": "45",
     "WINDOWS_MCP_POINTER": "virtual",
     "WINDOWS_MCP_COMPACT": "1",
     "WINDOWS_MCP_PROGRESS": "1",

@@ -54,7 +54,8 @@ def _worker():
         while (event := _events.get()) is not None:
             if proc is None or proc.poll() is not None:
                 proc = subprocess.Popen(
-                    [sys.executable, "-I", str(Path(__file__).with_name("progress_window.py"))],
+                    [sys.executable, "-I", str(Path(__file__).with_name("progress_window.py")),
+                     str(os.getpid())],
                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )

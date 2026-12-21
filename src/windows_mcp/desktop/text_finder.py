@@ -75,6 +75,11 @@ class EscapeGuard:
         """返回本批次是否已急停或自上次检查以来检测到按下物理 Esc。"""
         if self._aborted:
             return True
+        # A waiting process can be first to observe a physical Esc.
+        from windows_mcp.desktop import operation_queue
+        if operation_queue.aborted():
+            self._aborted = True
+            return True
         if time.monotonic() < self._ignore_until:
             # 屏蔽窗内仍消耗掉低位标志，防止窗结束后误报
             self._user32.GetAsyncKeyState(_VK_ESCAPE)
