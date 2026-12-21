@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import threading
 import time
 
 import win32api
@@ -62,13 +63,90 @@ def window_key(hwnd):
         raise StopFocus("[TARGET_CHANGED] 原窗口已关闭、最小化或不可操作。") from None
 
 
+_pending_lock = threading.Lock()
+_pending = None
+
+
+def cancel_pending():
+    global _pending
+    with _pending_lock:
+        if _pending is not None:
+            _pending.set()
+            _pending = None
+
+
+def _wait_for_client(client, stop):
+    """No task, tool arguments or replay callback are retained."""
+    global _pending
+    try:
+        while not stop.wait(0.15):
+            if ctypes.windll.user32.GetAsyncKeyState(27) & 0x8001:
+                return
+            if gui.GetForegroundWindow() == client.hwnd or not gui.IsWindow(client.hwnd):
+                return
+            if not idle():
+                continue
+            if ai_client.Client.read(client.hwnd) != client:
+                return
+            with _pending_lock:
+                if stop.is_set() or _pending is not stop:
+                    return
+                if not idle():
+                    continue
+                if not activate(client.hwnd):
+                    if not idle():
+                        continue
+                    gui.FlashWindow(client.hwnd, True)
+                return
+    except Exception:
+        # Never try another client if the original one is gone.
+        return
+    finally:
+        with _pending_lock:
+            if _pending is stop:
+                _pending = None
+
+
+def defer_return(client):
+    global _pending
+    stop = threading.Event()
+    with _pending_lock:
+        if _pending is not None:
+            _pending.set()
+        _pending = stop
+    threading.Thread(
+        target=_wait_for_client, args=(client, stop), daemon=True, name="MCP delayed return"
+    ).start()
+
+
+def minimize_task(target, client):
+    if not target:
+        return False
+    hwnd = target[0][0]
+    try:
+        if client and client.hwnd == hwnd:
+            return False
+        if gui.GetForegroundWindow() == hwnd or gui.IsIconic(hwnd):
+            return False
+        if input_warning(hwnd) or window_key(hwnd) != target:
+            return False
+        if gui.GetForegroundWindow() == hwnd:
+            return False
+        # SW_SHOWMINNOACTIVE: do not activate the task while minimizing.
+        return bool(ctypes.windll.user32.ShowWindowAsync(hwnd, 7))
+    except Exception:
+        return False
+
+
 class Session:
     def __init__(self, owner, guard, should_return=True):
-        should_return = should_return and os.getenv("WINDOWS_MCP_CLIENT", "auto").lower() != "off"
+        cancel_pending()
+        enabled = os.getenv("WINDOWS_MCP_CLIENT", "auto").lower() != "off"
         self.owner = owner
         self.guard = guard
-        self.client = ai_client.locate(activity.client_name.get()) if should_return else None
-        self.should_return = should_return
+        self.client = ai_client.locate(activity.client_name.get()) if enabled else None
+        self.should_return = should_return and enabled
+        self.return_enabled = enabled
         self.budget = LIMIT
         self.target = None
         self.resumes = 0
@@ -163,7 +241,14 @@ class Session:
         self.returned = True
         if self.resumes:
             report += f"\n[RESUMED] {self.resumes}"
-        if not self.should_return:
+        if self.expired:
+            if minimize_task(self.target, self.client):
+                report += "\n[MINIMIZE_REQUESTED]"
+            else:
+                report += "\n[MINIMIZE_SKIPPED]"
+            if not self.return_enabled:
+                return report
+        elif not self.should_return:
             return report
         c = self.client
         if not c:
@@ -178,6 +263,9 @@ class Session:
                 return report
             if idle() and activate(c.hwnd):
                 return report + f"\n[RETURNED] {c.tag}"
+            if self.expired and not idle():
+                defer_return(c)
+                return report + f"\n[RETURN_PENDING] {c.tag}"
             gui.FlashWindow(c.hwnd, True)
             return report + f"\n[RETURN_NOTICE] {c.tag} 用户忙或系统限制，未抢焦点。"
         except Exception:

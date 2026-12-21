@@ -196,6 +196,9 @@ def with_analytics(
             except Exception:
                 pass
 
+            if tool_name in {"Click-Tool", "Type-Tool", "Scroll-Tool", "Move-Tool", "Shortcut-Tool", "Batch-Tool", "App-Tool"}:
+                from windows_mcp.desktop.focus_recovery import cancel_pending
+                cancel_pending()
             token = activity.begin(tool_name)
             host_token = activity.client_name.set(client_data.get("client_name") or "")
             cancel = threading.Event()

@@ -21,7 +21,7 @@ uv run --locked --extra dev pytest -q
 ~~~powershell
 git remote add origin https://github.com/YOUR-NAME/windows-mcp-personal.git
 git push -u origin main
-python scripts/build_custom_release.py dist/0.4.0
+python scripts/build_custom_release.py dist/0.5.0
 ~~~
 
 打包脚本只读取 HEAD 中的发行文件。把 ZIP 和 SHA256SUMS.txt 一起附到 GitHub Release。下载后可用 Get-FileHash 验证 SHA256。源码仓库有测试和 CI，安装包只含运行所需的源码、安装器和说明。发行版本见 VERSION。保留的 Python 包名、元数据及注册表清单属于上游兼容信息，请勿用上游身份发布到 PyPI 或 MCP Registry。

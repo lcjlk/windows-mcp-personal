@@ -33,6 +33,9 @@ def world(monkeypatch):
     w.client = ai.Client(11, 50, 60.0, "chatgpt")
     monkeypatch.setattr(ai, "locate", lambda hint: w.client)
     monkeypatch.setattr(ai.Client, "read", lambda hwnd: w.client)
+    w.minimize = Mock(return_value=True)
+    monkeypatch.setattr(focus.ctypes.windll.user32, "ShowWindowAsync", w.minimize)
+    monkeypatch.setattr(focus.gui, "IsIconic", lambda h: False)
     w.flash = Mock()
     monkeypatch.setattr(focus.gui, "FlashWindow", w.flash)
     w.guard = Mock()
@@ -52,14 +55,20 @@ def test_recover_then_return_once(world):
     assert world.attempts == [(6, 7), (6, 11)]
 
 
-def test_busy_timeout_flashes_only(world):
+def test_busy_timeout_minimizes_then_defers(world, monkeypatch):
+    later = Mock()
+    monkeypatch.setattr(focus, "defer_return", later)
     world.busy_until = 80
     with pytest.raises(focus.StopFocus, match="FOCUS_TIMEOUT"):
         world.s.before(7, "type")
     assert world.now == pytest.approx(15)
     assert world.progress == pytest.approx([15, 12, 9, 6, 3])
-    assert "[RETURN_NOTICE]" in world.s.finish("timeout")
-    world.flash.assert_called_once_with(11, True)
+    result = world.s.finish("timeout")
+    assert "[RETURN_PENDING]" in result
+    assert "[MINIMIZE_REQUESTED]" in result
+    world.minimize.assert_called_once_with(7, 7)
+    later.assert_called_once_with(world.client)
+    world.flash.assert_not_called()
     assert not world.attempts
 
 
@@ -160,3 +169,48 @@ def test_last_input_and_held_buttons(monkeypatch):
         focus.ctypes.windll.user32, "GetAsyncKeyState", lambda key: 0x8000 if key == 1 else 0
     )
     assert not focus.idle()
+
+
+@pytest.mark.parametrize(
+    "case", ["idle", "cancel", "escape", "replaced", "gone", "manual", "blocked"]
+)
+def test_pending_only_returns_original_client(world, monkeypatch, case):
+    stop = Mock()
+    monkeypatch.setattr(focus, "_pending", stop)
+    world.busy_until = 3
+
+    def wait(delay):
+        world.now = round(world.now + delay, 2)
+        assert world.now < 4
+        if case == "cancel":
+            focus.cancel_pending()
+            return True
+        return False
+
+    stop.wait.side_effect = wait
+    stop.is_set.return_value = False
+    monkeypatch.setattr(
+        focus.ctypes.windll.user32, "GetAsyncKeyState", lambda k: 0x8000 if case == "escape" else 0
+    )
+    monkeypatch.setattr(focus.gui, "IsWindow", lambda h: case != "gone")
+    if case == "manual":
+        world.fg = 11
+    if case == "replaced":
+        monkeypatch.setattr(ai.Client, "read", lambda h: None)
+    if case == "blocked":
+        monkeypatch.setattr(focus, "activate", lambda hwnd: False)
+    focus._wait_for_client(world.client, stop)
+    assert focus._pending is None
+    assert world.attempts == ([(3, 11)] if case == "idle" else [])
+    assert world.flash.called == (case == "blocked")
+
+
+def test_minimize_protects_reused_and_foreground_windows(world):
+    world.moved = True
+    assert not focus.minimize_task(world.s.target, world.client)
+    world.moved = False
+    world.fg = 7
+    assert not focus.minimize_task(world.s.target, world.client)
+    world.fg = 8
+    assert not focus.minimize_task(world.s.target, ai.Client(7, 50, 60.0, "chatgpt"))
+    world.minimize.assert_not_called()
