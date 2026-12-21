@@ -1,110 +1,313 @@
 # Windows MCP Personal
 
-让支持 MCP 的 Windows 客户端查看窗口、识别中文控件，并按需执行桌面操作。个人发行版 **0.5.0**，基于 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 和 [Windows-MCP Custom](https://github.com/MythrynOS/windows-mcp-custom)。保留原作者及贡献者的 [MIT 许可](LICENSE.md) 和[来源记录](NOTICE.md)。
+[简体中文](#zh) · [English](#en) · [Download ZIP](https://github.com/lcjlk/windows-mcp-personal/releases/latest/download/Windows-MCP-Personal.zip) · [Releases](https://github.com/lcjlk/windows-mcp-personal/releases/latest) · [CI](https://github.com/lcjlk/windows-mcp-personal/actions/workflows/release.yml)
 
-[下载最新正式版本](https://github.com/lcjlk/windows-mcp-personal/releases/latest) · [自动测试与发布](https://github.com/lcjlk/windows-mcp-personal/actions/workflows/release.yml) · [发布说明](custom/README.md)
+**Windows x64 · Local MCP over stdio · v0.5.0**
 
-## 作者与项目来源
+<a id="zh"></a>
 
-这是由 [lcjlk](https://github.com/lcjlk) 维护的非官方个人分支。感谢以下作者和贡献者。
+## 简体中文
 
-| 来源 | 作者或维护者 | 主要贡献 |
-| --- | --- | --- |
-| [Windows-MCP 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | **Jeomon George** 和上游贡献者 | Windows 桌面操作、控件树和 MCP 服务 |
-| [Windows-MCP Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | **[MythrynOS](https://github.com/MythrynOS)** 和增强版贡献者 | WindowState、Batch、本地 OCR、操作配方与多客户端配置 |
-| [Python-UIAutomation-for-Windows](https://github.com/yinkaisheng/Python-UIAutomation-for-Windows) | **yinkaisheng** 和贡献者 | 项目内随附的 UI Automation 组件 |
+让 AI 在 Windows 上查看控件、填写表单、操作应用。**默认不移动你的鼠标**，屏幕顶部显示当前动作和批次进度。切到别的窗口时，绑定目标的批次会在下一步前暂停。精简回执默认开启。
 
-个人版加入精简回执、桌面进度窗、虚拟指针、失焦恢复与延迟返回。本分支独立发布和维护。问题请提交到[本仓库](https://github.com/lcjlk/windows-mcp-personal/issues)。
+[版本对比](#compare-zh) · [安装](#install-zh) · [接入客户端](#clients-zh) · [实测与排错](#test-zh) · [署名与许可](#credits)
 
-项目保留 [MIT 许可及版权声明](LICENSE.md)。随附的 UI Automation 组件适用 [Apache 2.0](LICENSES/Apache-2.0.txt)。详见[来源及修改记录](NOTICE.md)。本项目与文中提及的 AI 客户端厂商无官方关联。
+<a id="compare-zh"></a>
 
-**使用提醒**　桌面服务可以读取窗口、截屏及操作真实应用。仅连接可信的本机客户端。建议先使用观察模式，避免将客户端配置、截图和日志提交到 GitHub。参见[安全说明](SECURITY.md)。
+### 选哪个版本？
 
-## 0.5.0 超时最小化和延迟返回
+下面比较的是本分支采用的两个固定版本。各项目独立编号，版本号不能跨项目比较。
 
-使用虚拟指针时，建议把操作放入 Batch 并用 window 指定唯一的目标标题。MCP 在执行下一步前发现窗口失焦时暂停，顶部显示剩余时间。每 3 秒检查一次，单批累计最多等待 15 秒。等待在本机执行，不需要模型轮询。
+| 需求 | [原版 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | [增强版 Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | 个人版 Personal 0.5.0 |
+| --- | --- | --- | --- |
+| 看窗口、执行操作 | 桌面快照、键鼠、文件和系统工具 | 增加 `WindowState` 增量读取、本地 OCR、`Batch` 和操作配方 | 沿用增强版窗口和批处理能力，默认只开放选定桌面工具 |
+| 减少模型上下文 | 可筛选工具 | 按窗口返回差异，合并连续动作 | 再压缩重复控件和成功回执，保留定位、读取和错误信息，窗口缓存上限 32 个 |
+| 人和 AI 共用电脑 | 使用系统指针 | 使用系统指针 | 默认通过 UI Automation 操作支持的控件，显示独立指针标记和顶部进度窗 |
+| 中途切走 | 无下述恢复流程 | 无下述恢复流程 | 每 3 秒检查空闲，累计等待 15 秒后停止，按条件最小化并延迟返回 |
+| 权限与配置 | 原生 CLI 选择工具 | 安装默认请求提权，可选普通模式，导出 4 种格式 | 默认当前权限，可先观察，导出 7 份片段，只做自检和导出，不写客户端 |
 
-- 最近 3 秒没有鼠标或键盘输入、鼠标键和常用修饰键均已松开时，才请求 Windows 恢复前台。Windows 的最后输入时间也可能受自动化按键影响。
-- 继续前核对原窗口句柄、进程、标题、位置和权限。关闭、最小化、歧义或窗口变化会停止。只继续尚未执行的步骤，不重放已经发出的输入。单个工具、步骤执行中途的失败及结果不明的操作不自动重试。
-- 按 Esc 或取消任务可以停止等待。超时返回 FOCUS_TIMEOUT，剩余动作不再执行，也不会稍后唤醒。
-- 默认在批次完成或超时后返回调用客户端。连续多个批次时，中间批次用 return_to_client=false，最后一批用默认值。MCP 无法读取聊天中的完整任务计划。
-- 失焦累计达 15 秒时，终止本批并请求最小化原任务窗口，不关闭文件。若原窗口已被替换、已变更、重新处于前台或是客户端本身，会跳过最小化。超时视为任务终止，即使该批是中间批次也会尝试返回，除非设置了 off。
-- 超时后如果你还在操作，返回 RETURN_PENDING。后台只保留原客户端标识，检测到连续 3 秒没有键鼠输入后请求返回，不重放任务。无需模型轮询。按 Esc、手动返回、启动新的桌面操作或结束本地服务会取消待返回请求。
-- 正常完成时用户仍忙，或 Windows 拒绝切换时，只请求闪烁客户端任务栏按钮。未找到唯一客户端或窗口已变化时返回 RETURN_SKIPPED。不会通过移动鼠标、模拟 Alt 或切换浏览器标签页强制激活应用。
+**能省多少 token？** 用 `o200k_base` 测量同一简体中文示例，关闭和开启精简模式时，服务说明为 373 → 119，10 次等待的成功回执为 118 → 7，60 行模拟 Button 数据为 960 → 727。这些数字只统计指定文本，不含工具定义、图片或模型推理，不能直接推算整次任务费用。
 
-### 客户端选择
+<a id="install-zh"></a>
 
-默认 WINDOWS_MCP_CLIENT 为 auto，优先查找启动 MCP 的父进程窗口，再参考客户端名称和开始时的前台窗口。可在本机配置中指定 chatgpt、codex、deepseek-harness、gemini、claude、cursor、vscode、antigravity 或 off。off 关闭返回功能。已开启 0.3.0 虚拟模式的用户更新源码并重连即可使用默认策略。
+### 安装并验证
 
-导出器增加 chatgpt.mcp.json、deepseek-harness.mcp.json 和 gemini.mcp.json 三份本地 stdio 配置示例。仅供支持相应格式的本机宿主使用。浏览器或 PWA 只在可见窗口标题能匹配当前 AI 页面时识别。配置文件并不会为网页添加本地 MCP 支持。DSH 的 YAML 片段默认选择 DeepSeek Harness。
+1. 在 Windows x64 上用普通权限安装 [PowerShell 7](https://aka.ms/powershell) 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。安装后重新打开终端，运行 `pwsh --version` 和 `uv --version`。只有 Windows PowerShell 5.1 时需要另装 PowerShell 7。
+2. 从[同一次发布](https://github.com/lcjlk/windows-mcp-personal/releases/latest)下载 `Windows-MCP-Personal.zip` 和 `SHA256SUMS.txt`，放在同一目录。在该目录打开 PowerShell，核对哈希。输出为 `False` 时停止，重新下载核对。
 
-## 0.3.0 虚拟指针
-
-个人版导出的配置默认启用虚拟指针。升级时重新导出并替换原有配置，或在服务的 env 中增加 WINDOWS_MCP_POINTER = "virtual"，然后重新连接。旧实例继续使用启动时的配置。直接运行上游 serve 命令时需要显式设置该变量。
-
-- 你的物理鼠标照常使用。MCP 在目标附近短暂显示青绿色 AI 标记，标记允许鼠标穿透。关闭进度窗会同时隐藏标记，指针隔离仍然有效。
-- Move 只标记位置。单击、滚动和填值通过 Windows UI Automation 操作支持相应接口的前台控件。滚动省略坐标时使用上次虚拟位置，不读取物理鼠标位置。
-- 拖拽、真实悬停、右键、中键、连击和管理员物理指针通道在此模式下不可用。遇到不支持的控件，请使用应用提供的键盘导航或请用户处理。不要自动切回系统鼠标或重复提交结果不明确的操作。
-- 两个指针仍共用一个桌面、前台焦点、键盘和剪贴板。用 Batch 的 window 参数绑定目标，切换窗口后重新观察。检测到用户按住鼠标键时会拒绝新的指针操作。不能保证两个人同时编辑同一控件时互不影响。
-- 仅在你愿意共享真实鼠标时，将 WINDOWS_MCP_POINTER 设为 "system" 并重连。不要同时运行旧版和新版操作同一个桌面。
-
-## 0.2.0 顶部进度和精简回执
-
-默认导出的配置开启这两项功能。升级用户请重新导出并替换旧的客户端条目，然后重启连接。仅更新代码不会给旧配置添加开关。
-
-- **桌面进度**　调用本服务时，在主屏工作区顶部显示当前动作。单次操作显示活动条，Batch 按已成功执行的顶层步骤计数，条件分支和循环显示当前子动作。结束后约 2.5 秒收起，暂停、中止或异常保留约 5 秒。进度表示本次调用，无法获知其他工具或整个对话的计划。
-- **不打扰输入**　悬浮窗不主动获取焦点，允许点击穿透。它只接收预设动作名称、计数和状态，不展示输入值或窗口标题。Windows 上请求从截图中排除进度窗，第三方捕获方式可能有差异。进度窗只用于显示，不提供接管按钮。执行 Batch 时可按 Esc 急停。
-- **减少上下文**　保留工具列表、窗口控件编号、坐标、状态和图像设置。连续同类控件共用一行类型和能力标记。成功批次省略重复的基础操作回执和计时，保留定位、读取、跳过和异常信息。需要逐步排查时关闭精简模式。
-
-### 本地测量
-
-按 o200k_base 对以下纯文本分段统计。使用默认简体中文配置，不含工具 schema、协议封装、图片或模型思考。差异不能直接换算成一次任务的总费用。
-
-| 测量项 | 原输出 token | 精简后 token |
-| --- | ---: | ---: |
-| 服务端操作说明 | 373 | 119 |
-| 连续执行 10 次 0.25 秒等待的成功回执 | 118 | 7 |
-| 60 个连续 Button 控件的模拟数据行 | 960 | 727 |
-
-要单独关闭功能，在 custom/settings.local.json 合并下列设置（1 开启，0 关闭），重新导出并重连。也可以直接修改对应客户端条目的 env。
-
-~~~json
-{"env":{"WINDOWS_MCP_COMPACT":"0","WINDOWS_MCP_PROGRESS":"0"}}
+~~~powershell
+$expected = ((Get-Content .\SHA256SUMS.txt -First 1) -split '\s+')[0]
+(Get-FileHash .\Windows-MCP-Personal.zip -Algorithm SHA256).Hash -eq $expected
 ~~~
 
-## 第一次使用
 
-需要 Windows x64、[PowerShell 7](https://aka.ms/powershell) 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。解压到固定目录，在此目录打开终端。首次运行会联网下载 Python 和锁定的依赖。建议先试观察模式。
+3. 把 ZIP 完整解压到固定位置。在包含 `Install.cmd` 的目录打开终端，先运行观察模式。首次安装会联网准备 Python 和锁定的依赖，自检通过本机 stdio 列出工具，不操作桌面。
 
 ~~~powershell
 .\Install.cmd --observe --check
 ~~~
 
-自检通过后，终端会列出工具和导出目录。将其中一份配置合并到客户端并重启连接。Codex 用 codex.toml，VS Code 用 vscode.mcp.json，Cursor 和 Claude Desktop 用 mcp.json。DSH 使用 dsh.cordis.patch.yml，保留原有授权限制。脚本不写入客户端。更换目录或模式后重新导出并替换旧条目。
+4. 看到 `OK: stdio` 和 3 个工具（`ControlStatus`、`DisplayInventory`、`WindowState`）后，记下末尾打印的目录。首次默认是 `client-config`，已有目录时会生成带随机后缀的新目录。按下方教程接入，用观察提示词验证。
+5. 确认需要点击和输入时，再运行下面的标准模式命令。默认应看到 13 个工具。**用新目录里的同名条目替换观察配置并重启客户端**，否则仍是观察模式。
 
-在客户端试试“只调用 WindowState 读取前台窗口，列出可见的按钮，不要截图”。窗口内容可能包含敏感信息，使用前请关闭不希望模型看到的窗口。
+~~~powershell
+.\Install.cmd --check
+~~~
 
-| 运行命令 | 可用能力 |
+双击安装默认使用标准模式并跳过自检。仅在可信客户端必须操作高权限窗口时考虑 `.\Install.cmd --admin`，连接时通过 gsudo 请求授权，不能与 `--check` 同用。已提权的终端会把权限传给子进程。观察模式仍能读取屏幕文字和窗口图像，使用前请关闭敏感窗口。
+
+<a id="clients-zh"></a>
+
+### 接入客户端
+
+[Codex](#codex-zh) · [VS Code](#vs-code-zh) · [Cursor](#cursor-zh) · [Claude Desktop](#claude-desktop-zh) · [Gemini CLI](#gemini-cli-zh) · [DSH](#dsh-zh) · [ChatGPT](#chatgpt-zh)
+
+以下步骤适用于能在同一 Windows 桌面启动本地进程的客户端。**只选一份片段**，先备份目标文件。JSON 文件不存在时可复制整份并改为目标文件名。已有文件时只合并对应节点下的 `windows-mcp-personal`，完整保留 `command`、`args`、`env` 和其他服务。不要拼接两个 JSON 根对象。片段含本机绝对路径，请勿提交。
+
+<a id="codex-zh"></a>
+
+#### [Codex 桌面端与 CLI](https://developers.openai.com/codex/mcp/)
+
+1. 用 PowerShell 运行 `notepad "$HOME\.codex\config.toml"`。自定义了 `CODEX_HOME` 时，打开该目录的 `config.toml`。
+2. 将 `codex.toml` 中的 `[mcp_servers.windows-mcp-personal]` 和 `[mcp_servers.windows-mcp-personal.env]` 两段完整复制到末尾。已有同名段时替换这两段，保留其余设置。
+3. 完全退出并重开 Codex，新建会话。安装了 CLI 时可用 `codex mcp list` 检查服务，再执行下方观察测试。
+
+<a id="vs-code-zh"></a>
+
+#### [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
+
+1. 在本机窗口按 `Ctrl+Shift+P`，执行 `MCP: Open User Configuration`。仅当前项目使用时也可以编辑 `.vscode/mcp.json`，不要提交本机路径。
+2. 从 `vscode.mcp.json` 合并到 **`servers`**，保留 `"type": "stdio"`。用 `MCP: List Servers` 选择服务并启动或重启，确认信任后在聊天工具列表检查 `WindowState`。
+
+<a id="cursor-zh"></a>
+
+#### [Cursor](https://cursor.com/docs/mcp)
+
+1. 全局使用时编辑 `%USERPROFILE%\.cursor\mcp.json`，仅当前项目使用时编辑 `.cursor/mcp.json`。从 `mcp.json` 合并到 `mcpServers`。
+2. 在 Cursor 的 MCP 设置里启用服务，重载窗口，在 Agent 中运行观察测试。
+
+<a id="claude-desktop-zh"></a>
+
+#### [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
+
+1. 打开设置中的 Developer → Edit Config，或编辑 `%APPDATA%\Claude\claude_desktop_config.json`。从 `mcp.json` 合并到 `mcpServers`。
+2. 从系统托盘彻底退出 Claude，再启动并在新对话的工具菜单检查服务。此方法适用于支持本地配置的桌面版。
+
+<a id="gemini-cli-zh"></a>
+
+#### [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)
+
+1. 编辑 `%USERPROFILE%\.gemini\settings.json`，从 `gemini.mcp.json` 合并到 `mcpServers`，保留现有登录与模型设置。
+2. 重启 CLI 并输入 `/mcp` 检查工具。若要返回承载 CLI 的终端窗口，可试用 `WINDOWS_MCP_CLIENT=auto`。此文件不会给 Gemini 网页增加本地工具。
+
+<a id="dsh-zh"></a>
+
+#### DeepSeek Harness（DSH）
+
+1. 已装 `dsh-windows-mcp` 时，先备份活动 profile 的 `cordis.patch.yml`，找到 `id: windows-mcp-bridge`。将 `dsh.cordis.patch.yml` 中的启动命令、参数、工作目录、超时和环境变量按原缩进合并到现有 `config`，保留原名称与授权限制。不要重复添加桥。
+2. 重启对应 profile，在桥接日志检查 `windows` 服务并运行观察测试。插件更新后复查配置。仅当宿主支持 `mcpServers` JSON 时才改用 `deepseek-harness.mcp.json`，不要同时加载两份。
+
+<a id="chatgpt-zh"></a>
+
+#### [ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) 与其他本地宿主
+
+ChatGPT 网页的远程 MCP 连接器无法直接运行本机 EXE。不要把桌面控制服务暴露到公网。若有可信的本机宿主明确支持 stdio 和 `mcpServers`，可在该宿主中合并 `chatgpt.mcp.json`，重启后检查工具。没有此类宿主时建议使用上面的 Codex 方式。`chatgpt` 只提示返回哪个窗口，不能建立连接或切换浏览器标签。
+
+
+<a id="test-zh"></a>
+
+### 第一次实测与排错
+
+**观察模式**　先关掉敏感窗口，在客户端发送下面这句话。
+
+> 只调用 windows-mcp-personal 的 WindowState，列出前台窗口标题和三个可见控件。不要截图、点击或输入。
+
+**标准模式**　手动打开一个空白记事本，确保能唯一识别它，再试下面的任务。若应用不支持安全填值，请让 AI 停下。
+
+> 先用 WindowState 确认空白记事本，若不唯一就停止。用绑定该窗口的 Batch 在编辑区输入 MCP test，然后读回验证。不要保存、关闭或改用系统鼠标。
+
+| 现象 | 处理方法 |
 | --- | --- |
-| Install.cmd --observe --check | 查看窗口和显示器。WindowState 仍能读取文字、截取窗口。 |
-| Install.cmd --check | 当前权限，增加 Batch、点击、输入、截图、等待等操作。双击安装默认使用此模式，省略自检。 |
-| Install.cmd --admin | 显式选择管理员模式，连接时通过 gsudo 请求授权。只给可信客户端使用。 |
+| 找不到 uv 或 pwsh | 新开终端，用 `where.exe uv` 和 `where.exe pwsh` 检查 PATH。确认两个命令都能定位到可执行文件。 |
+| 只有 3 个工具，或服务无法启动 | 检查是否选错导出目录、重复注册或移动过安装目录。重新安装并替换对应条目，彻底重启宿主。 |
+| 顶部进度窗很快消失 | 它显示本次调用或批次已完成的顶层步骤，成功后约 2.5 秒收起，不代表整段对话进度。 |
+| 无法点击或拖动 | 虚拟模式只支持部分前台控件的单击、滚动和填值。`Move` 仅标记位置。右键、中键、连击、真实悬停和拖动不可用。可尝试键盘导航。 |
+| 没有恢复或返回 | 单纯移动鼠标不一定失焦。切走窗口才会触发相应检查。Windows 可能拒绝激活，窗口不唯一或已变化时可能返回 `RETURN_SKIPPED`。 |
 
-所有模式均保留 ControlStatus。观察模式限制工具列表，不提供系统隔离。标准模式仍能借助键鼠操作其他应用。如果终端本身已提权，子进程会继承权限。管理员模式可能下载经校验的 gsudo，不支持 --check。自检使用本机 stdio 连接核对工具列表，不操作桌面。配置默认关闭匿名遥测。直接运行原生 serve 命令不套用以上限制。
+**暂停和返回规则**　为 `Batch` 指定唯一的 `window`。失焦后每 3 秒检查一次，键鼠连续空闲 3 秒、相关按键已松开，并且窗口身份、标题、位置和权限仍匹配时才尝试继续。按 **Esc** 急停，收到 `ESC_ABORT` 后不要重试。物理鼠标仍可使用，但前台焦点、键盘和剪贴板由双方共享。
 
-## 三个版本有什么区别
+- 同一批累计等待 15 秒会返回 `FOCUS_TIMEOUT`，放弃剩余步骤并尝试最小化原任务窗口。若仍有输入，`RETURN_PENDING` 表示仅等待空闲 3 秒后返回客户端，不会续做任务。按 Esc、手动返回、发起新操作或停止服务可取消等待。
+- 正常完成时默认尝试返回，用户仍忙时可能只闪烁任务栏。多批次任务可在中间批次传 `return_to_client=false`。等待由本机处理，无需模型轮询。
 
-| 项目 | 原版 0.9.1 | Custom 1.0.1 | Personal 0.5.0 |
+### 个性化与更新
+
+在客户端服务的 `env` 中修改下表的字符串值并重连，或把覆盖项写进 `custom/settings.local.json`，重新导出并替换条目。更新时解压到新目录并重复安装流程，验证后再移除旧配置。不要让两个服务同时操作桌面。直接运行原生 `serve` 不会自动应用这些导出设置。
+
+| 变量 | 默认值及选择 |
+| --- | --- |
+| `WINDOWS_MCP_COMPACT` | `1` 默认精简，排查逐步回执用 `0` |
+| `WINDOWS_MCP_PROGRESS` | `1` 显示进度窗，`0` 同时隐藏指针标记，仍保留指针隔离 |
+| `WINDOWS_MCP_POINTER` | `virtual` 使用虚拟指针，仅在愿意共享真实鼠标时改为 `system` |
+| `WINDOWS_MCP_CLIENT` | 通用配置为 `auto`，可指定 `codex`、`chatgpt`、`deepseek-harness`、`gemini`、`claude`、`cursor`、`vscode`、`antigravity`，用 `off` 禁用返回 |
+
+---
+
+<a id="en"></a>
+
+## English
+
+Let an AI client inspect Windows controls, fill forms and operate apps. **The default profile leaves your physical pointer in place.** A click-through strip shows the current action and batch progress. If you switch away, a window-bound batch pauses before the next step. Compact replies are on by default.
+
+[Compare editions](#compare-en) · [Install](#install-en) · [Connect a client](#clients-en) · [Test and troubleshoot](#test-en) · [Credits](#credits)
+
+<a id="compare-en"></a>
+
+### Which edition fits your workflow?
+
+These are the exact revisions used by this fork. Each project numbers its releases independently.
+
+| Need | [Original 0.9.1](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d) | [Custom 1.0.1](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df) | Personal 0.5.0 |
 | --- | --- | --- | --- |
-| 核心工具 | 通用桌面、文件、进程和系统工具 | 增加 WindowState 和 Batch，支持窗口增量、本地 OCR、连续操作 | 保留 Custom 能力，提供观察和操作两套工具清单 |
-| 启动 | 原生 CLI 可筛选工具 | 默认请求管理员权限，可选普通模式 | 默认当前权限，管理员需明确指定 |
-| 配置 | 通用 MCP 服务 | 导出四种格式，旧入口还能写客户端 | 只导出，支持握手自检，独立名称 windows-mcp-personal |
-| 窗口缓存 | 无此扩展 | 按句柄持续保存 | 最多保存最近更新的 32 个窗口，淘汰后再读返回完整控件表 |
+| Inspect and act | Desktop snapshots, input, file and system tools | Adds incremental `WindowState`, local OCR, `Batch` and recipes | Keeps window and batch features with a smaller default desktop tool list |
+| Context usage | Select tools | Requests window changes and groups actions | Also condenses repeated controls and success messages, retains reads and errors, caches up to 32 windows |
+| Share the desktop | System pointer | System pointer | Uses UI Automation on supported controls, with a separate target marker and top progress strip |
+| Switch apps mid-task | No recovery sequence described here | No recovery sequence described here | Checks idle time every 3 seconds, stops after 15 seconds of cumulative waiting, can minimize and return later |
+| Setup | Native CLI tool selection | Requests elevation by default, supports standard privileges and four export formats | Runs at current privileges, offers observation mode and a local self-test, exports seven snippets without editing clients |
 
-通过 Git 核对的[原版基线](https://github.com/CursorTouch/Windows-MCP/tree/b4733e65edf49b401cb3dd507e6a8ef1daa4284d)是 [Custom 基线](https://github.com/MythrynOS/windows-mcp-custom/tree/d2f114cd810e6c19d8920141ce6f234263d999df)的祖先。Custom 多 16 个提交，src 和 tests 合计改动 22 个文件，新增 3925 行、删除 8 行。该比较只适用于这两个提交。
+**What does compact mode save?** With `o200k_base` on the same Chinese samples, server instructions went from 373 to 119 tokens, a receipt for ten waits from 118 to 7, and 60 simulated Button rows from 960 to 727. These text counts exclude tool schemas, images and reasoning. They do not predict total task cost.
 
-## 操作提示
+<a id="install-en"></a>
 
-先用 WindowState 确认标题和控件，再用 Batch 操作。窗口变化、索引失效时重新读取。收到 ESC_ABORT 立即停止，避免自动重试。开始菜单和任务栏可能忽略模拟拖拽。Drag is not supported on XAML shell surfaces such as Start menu tiles and pinned taskbar buttons.
+### Install and verify
 
-更多信息见[本机设置与发布](custom/README.md)和[操作示例](custom/skill/windows-desktop-fast/SKILL.md)。
+1. Install [PowerShell 7](https://aka.ms/powershell) and [uv](https://docs.astral.sh/uv/getting-started/installation/) on Windows x64. Open a fresh, non-elevated terminal and run `pwsh --version` and `uv --version`. Windows PowerShell 5.1 alone is insufficient.
+2. Download `Windows-MCP-Personal.zip` and `SHA256SUMS.txt` from the [same release](https://github.com/lcjlk/windows-mcp-personal/releases/latest). Run this in their directory. If it prints `False`, stop and download both files again.
+
+~~~powershell
+$expected = ((Get-Content .\SHA256SUMS.txt -First 1) -split '\s+')[0]
+(Get-FileHash .\Windows-MCP-Personal.zip -Algorithm SHA256).Hash -eq $expected
+~~~
+
+
+3. Extract the entire ZIP to a permanent folder. For English tool descriptions, create `custom/settings.local.json` containing `{"language":"en"}` before installation, or merge that field into your existing file. The default is Simplified Chinese. Open a terminal beside `Install.cmd` and start with observation mode.
+
+~~~powershell
+.\Install.cmd --observe --check
+~~~
+
+4. The first run downloads Python and locked dependencies as needed. The stdio check lists tools without operating the desktop. Look for `OK: stdio` and three tools (`ControlStatus`, `DisplayInventory`, `WindowState`). Use the output directory printed at the end. It starts as `client-config` and gets a random suffix if already present. Connect one client below and try the observation prompt.
+5. When ready to allow clicks and typing, run the standard profile below. Expect 13 tools with default settings. **Replace the observation entry with the entry from the new directory and restart the client.**
+
+~~~powershell
+.\Install.cmd --check
+~~~
+
+Double-clicking installs the standard profile without a self-test. An elevated terminal passes privileges to child processes. Reserve `.\Install.cmd --admin` for trusted clients that must interact with elevated windows. It requests elevation through gsudo on connection and cannot be combined with `--check`. Observation mode can still read window text and images. Close sensitive windows first.
+
+<a id="clients-en"></a>
+
+### Connect a client
+
+[Codex](#codex-en) · [VS Code](#vs-code-en) · [Cursor](#cursor-en) · [Claude Desktop](#claude-desktop-en) · [Gemini CLI](#gemini-cli-en) · [DSH](#dsh-en) · [ChatGPT](#chatgpt-en)
+
+Use a host that can start a local process on the same Windows desktop. Back up the destination and **choose one snippet**. For a new JSON file, copy the whole snippet under the destination filename. For an existing file, merge only `windows-mcp-personal` under the indicated key. Keep its full `command`, `args` and `env` along with other servers. Never append two JSON roots. Keep exported absolute paths out of Git.
+
+<a id="codex-en"></a>
+
+#### [Codex desktop and CLI](https://developers.openai.com/codex/mcp/)
+
+1. Run `notepad "$HOME\.codex\config.toml"` in PowerShell. If you set `CODEX_HOME`, use the `config.toml` in that directory.
+2. Append both sections from `codex.toml`, including `[mcp_servers.windows-mcp-personal]` and `[mcp_servers.windows-mcp-personal.env]`. Replace existing sections of the same name instead of duplicating them.
+3. Quit and reopen Codex, then start a new session. If the CLI is installed, run `codex mcp list` and try the observation prompt below.
+
+<a id="vs-code-en"></a>
+
+#### [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
+
+1. In a local window, press `Ctrl+Shift+P` and run `MCP: Open User Configuration`. For a single project, use `.vscode/mcp.json` and keep local paths out of commits.
+2. Merge `vscode.mcp.json` under **`servers`**, keeping `"type": "stdio"`. Run `MCP: List Servers`, select the server and start or restart it. Review the trust prompt and look for `WindowState` in chat tools.
+
+<a id="cursor-en"></a>
+
+#### [Cursor](https://cursor.com/docs/mcp)
+
+1. Edit `%USERPROFILE%\.cursor\mcp.json` globally or `.cursor/mcp.json` for the current project. Merge `mcp.json` under `mcpServers`.
+2. Enable the server in Cursor's MCP settings, reload the window and run the observation prompt in Agent.
+
+<a id="claude-desktop-en"></a>
+
+#### [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
+
+1. In Settings, use Developer → Edit Config or edit `%APPDATA%\Claude\claude_desktop_config.json`. Merge `mcp.json` under `mcpServers`.
+2. Quit Claude from the system tray, relaunch and check the tools menu in a new chat. This requires a desktop build with local server configuration.
+
+<a id="gemini-cli-en"></a>
+
+#### [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)
+
+1. Merge `gemini.mcp.json` under `mcpServers` in `%USERPROFILE%\.gemini\settings.json`. Keep existing authentication and model settings.
+2. Restart the CLI and enter `/mcp` to inspect tools. Try `WINDOWS_MCP_CLIENT=auto` if you want to return to the terminal hosting the CLI. This file does not add local tools to Gemini web.
+
+<a id="dsh-en"></a>
+
+#### DeepSeek Harness (DSH)
+
+1. With `dsh-windows-mcp` installed, back up the active profile's `cordis.patch.yml`. Find `id: windows-mcp-bridge` and merge the command, arguments, working directory, timeouts and environment from `dsh.cordis.patch.yml` into its existing `config`. Preserve indentation, names and authorization limits. Keep a single bridge.
+2. Restart that profile, check the bridge logs for the `windows` server and run the observation prompt. Recheck after plugin upgrades. Use `deepseek-harness.mcp.json` instead only for a host accepting `mcpServers` JSON.
+
+<a id="chatgpt-en"></a>
+
+#### [ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) and other local hosts
+
+ChatGPT's remote web connector cannot launch a local EXE directly. Keep this desktop service off the public internet. If a trusted local host explicitly supports stdio and `mcpServers`, merge `chatgpt.mcp.json` there, restart and check its tools. Otherwise use the Codex instructions above. The `chatgpt` hint selects a return window. It cannot establish a connection or switch browser tabs.
+
+<a id="test-en"></a>
+
+### First test and troubleshooting
+
+**Observation** — Close sensitive windows and send this prompt.
+
+> Use only WindowState from windows-mcp-personal. List the foreground window title and three visible controls. Do not capture images, click or type.
+
+**Standard** — Open a single blank Notepad window. Stop if the editor cannot accept input safely.
+
+> Use WindowState to identify the blank Notepad window. Stop if ambiguous. Bind Batch to that window, enter MCP test in the editor and read it back. Do not save, close or switch to the system pointer.
+
+| Symptom | What to check |
+| --- | --- |
+| uv or pwsh missing | Open a fresh terminal and check that `where.exe uv` and `where.exe pwsh` both resolve an executable on PATH. |
+| Only three tools or startup fails | Check for the wrong export, duplicate entries or a moved installation. Reinstall, replace the entry and fully restart the host. |
+| Progress disappears quickly | The strip tracks one call or completed top-level batch steps. It hides about 2.5 seconds after success. It cannot track the entire conversation. |
+| Clicks or drags fail | Virtual mode supports single clicks, scrolling and value entry on compatible foreground controls. `Move` only marks a location. Right, middle and repeated clicks, real hover and drag are unavailable. Try keyboard navigation. Drag is not supported on XAML shell surfaces such as Start menu tiles. |
+| No resume or return | Moving the mouse alone may leave focus unchanged. Windows can deny activation. An ambiguous or changed client can yield `RETURN_SKIPPED`. |
+
+**Focus and return** — Set `window` to a unique target in `Batch`. After focus loss the service checks every 3 seconds. It attempts to resume pending steps only after 3 idle seconds, with relevant keys and buttons released and the same window identity, title, position and privileges. Press **Esc** to stop. Never retry `ESC_ABORT`. Both parties still share focus, keyboard and clipboard.
+
+- After 15 seconds of cumulative waiting per batch, `FOCUS_TIMEOUT` discards remaining steps and requests minimization of the original target when safe. If input continues, `RETURN_PENDING` waits for 3 idle seconds to return to the client only. Esc, manual return, a new operation or service shutdown cancels that wait.
+- On normal completion the service attempts to return by default. It may only flash the taskbar while you are busy. Set `return_to_client=false` for intermediate batches. Waiting happens locally without model polling.
+
+### Preferences and upgrades
+
+Edit string values in the client's server `env` and reconnect, or put overrides under `env` in `custom/settings.local.json`, re-export and replace the entry. To upgrade, extract to a new folder and repeat setup. Verify before removing the old configuration. Avoid running two desktop controllers together. Running native `serve` directly skips the exported defaults.
+
+| Variable | Default and options |
+| --- | --- |
+| `WINDOWS_MCP_COMPACT` | `1` for compact replies, `0` for detailed receipts |
+| `WINDOWS_MCP_PROGRESS` | `1` shows progress, `0` hides both strip and marker while keeping pointer isolation |
+| `WINDOWS_MCP_POINTER` | `virtual` by default. Choose `system` only if willing to share your physical pointer |
+| `WINDOWS_MCP_CLIENT` | Generic exports use `auto`. Choose `codex`, `chatgpt`, `deepseek-harness`, `gemini`, `claude`, `cursor`, `vscode`, `antigravity` or use `off` to disable return |
+
+<a id="credits"></a>
+
+## 署名与许可 · Credits and licenses
+
+| 项目 · Project | 作者与贡献 · Authors and contributions |
+| --- | --- |
+| [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) | **Jeomon George** 与贡献者 · Desktop automation and MCP server |
+| [Windows-MCP Custom](https://github.com/MythrynOS/windows-mcp-custom) | **MythrynOS** 与贡献者 · WindowState, Batch, OCR, recipes and client exports |
+| [Windows MCP Personal](https://github.com/lcjlk/windows-mcp-personal) | **lcjlk** · 精简回执、虚拟指针、顶部进度和失焦恢复 · Compact replies, virtual pointer, progress and focus recovery |
+| [Python-UIAutomation-for-Windows](https://github.com/yinkaisheng/Python-UIAutomation-for-Windows) | **yinkaisheng** 与贡献者 · Bundled UI Automation component |
+
+独立维护的非官方分支，与所列客户端厂商无官方关联。This independently maintained fork is unaffiliated with the listed client vendors.
+
+[MIT](LICENSE.md) · [Apache 2.0 for UI Automation](LICENSES/Apache-2.0.txt) · [来源与修改记录 / Notices](NOTICE.md) · [安全 / Security](SECURITY.md) · [本机设置与发布 / Setup and releases](custom/README.md) · [操作示例 / Recipes](custom/skill/windows-desktop-fast/SKILL.md) · [反馈 / Issues](https://github.com/lcjlk/windows-mcp-personal/issues)
