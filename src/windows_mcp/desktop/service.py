@@ -20,7 +20,7 @@ from windows_mcp.tree.views import (
 from PIL import ImageFont, ImageDraw, Image
 from windows_mcp.tree.service import Tree, _excluded_process_names, _window_process_name
 from windows_mcp.desktop import window_capture
-from windows_mcp.desktop.control import get_controller
+from windows_mcp.desktop.control import SHORTCUT_MARK, get_controller
 from windows_mcp.desktop import virtual_pointer as vp
 from windows_mcp.infrastructure import safe_get
 from windows_mcp.desktop import control_overlay
@@ -188,7 +188,9 @@ def _send_shortcut_vk(vk: int, down: bool) -> None:
     instead of reporting a shortcut that never reached the target.
     """
     scan = ctypes.windll.user32.MapVirtualKeyW(vk, 0) & 0xFF
-    inserted = uia.SendInput(uia.KeyboardInput(vk, scan, _shortcut_event_flags(vk, down)))
+    event = uia.KeyboardInput(vk, scan, _shortcut_event_flags(vk, down))
+    event.union.ki.dwExtraInfo = ctypes.cast(SHORTCUT_MARK, ctypes.wintypes.PULONG)
+    inserted = uia.SendInput(event)
     if not inserted:
         raise RuntimeError(
             f"SendInput inserted no events for vk=0x{vk:02X} (down={down}); "

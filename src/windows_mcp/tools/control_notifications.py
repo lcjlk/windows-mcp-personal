@@ -13,6 +13,8 @@ from typing import Any, Callable
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 
+from windows_mcp.infrastructure import activity
+
 logger = logging.getLogger(__name__)
 
 
@@ -177,12 +179,14 @@ class ControlToolGate(Middleware):
 
     @staticmethod
     def _blocked(exc: Exception) -> ToolError:
-        return ToolError(
+        error = ToolError(
             json.dumps(
                 {"code": exc.code, "status": exc.status},
                 ensure_ascii=False,
             )
         )
+        error.control_code = exc.code
+        return error
 
     async def _begin_call(self, name: str) -> int:
         """Wait for the visible lease off-loop, retaining ownership on cancel."""
@@ -229,6 +233,17 @@ class ControlToolGate(Middleware):
             raise self._blocked(ControlBlocked(code, self.controller.status()))
 
     async def on_call_tool(self, context: MiddlewareContext, call_next: Callable) -> Any:
+        name = context.message.name
+        marker = activity.enter_call(name, getattr(context.message, "arguments", None))
+        try:
+            reply = await self._run_tool(context, call_next)
+        except BaseException as exc:
+            activity.leave_call(marker, name, error=exc)
+            raise
+        activity.leave_call(marker, name, reply)
+        return reply
+
+    async def _run_tool(self, context: MiddlewareContext, call_next: Callable) -> Any:
         self.notifier.remember(context)
         name = context.message.name
         if name == "ControlStatus":

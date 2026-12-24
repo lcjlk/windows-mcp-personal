@@ -127,6 +127,9 @@ async def main():
 
         async def call(name, **kw):
             result = await client.call_tool(name, kw)
+            if name != "ControlStatus" and any(tag in result.content[0].text for tag in
+                    ("ESC_ABORT", "USER_CONTROL", "FOCUS_TIMEOUT")):
+                raise RuntimeError(result.content[0].text[:120])
             if name == "WindowState" and kw.get("include_screenshot"):
                 data = next(block.data for block in result.content if block.type == "image")
                 with Image.open(io.BytesIO(base64.b64decode(data))) as im:
@@ -138,7 +141,7 @@ async def main():
 
         status = await call("ControlStatus")
         assert '"cooperative":true' in status.replace(" ", "")
-        assert "coop-3.15.8-r8" in status
+        assert "coop-3.15.8-r9" in status
         assert json.loads(status)["notice"]["layout"] == "top_center"
         consent = json.loads(status)["consent_countdown_seconds"]
         print("consent countdown seconds", consent, flush=True)

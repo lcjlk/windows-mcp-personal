@@ -10,6 +10,7 @@ from windows_mcp.tools import batch
 
 @pytest.fixture
 def world(monkeypatch):
+    monkeypatch.delenv("WINDOWS_MCP_WAIT_MODE", raising=False)
     w = SimpleNamespace(
         now=0.0, fg=7, busy_until=0.0, moved=False, attempts=[], progress=[], cancelled=False
     )
@@ -54,19 +55,21 @@ def test_shared_click_waits_then_resumes_in_same_window(world):
     world.s.owner._mouse_down = set()
     world.s.before(7, "click")
     assert 13 <= world.now < 13.1
-    assert 11.9 < world.s.budget <= 12
+    assert world.s.budget == 15
     assert world.s.resumes == 1 and not world.attempts
     world.s.before(7, "wait")
     assert world.s.resumes == 1
 
 
-def test_shared_input_and_focus_loss_spend_one_budget(world):
+def test_legacy_shared_input_and_focus_loss_spend_one_budget(world):
+    world.s.wait_mode = "batch"
     world.now = 10
     world.fg = 7
     world.s.owner.shared_input_at = world.now
     world.s.owner._pressed = set()
     world.s.owner._mouse_down = set()
     world.s.before(7, "wait")
+    assert 11.9 < world.s.budget <= 12
     world.fg = 8
     world.busy_until = 100
     with pytest.raises(focus.StopFocus, match="FOCUS_TIMEOUT"):
@@ -85,6 +88,111 @@ def test_shared_held_button_times_out(world):
         world.s.before(7, "type")
     assert world.now == pytest.approx(16)
     assert not world.attempts
+
+
+@pytest.mark.parametrize("mode,expected", [("batch", "batch"), ("invalid", "intervention"),
+                                            ("INTERVENTION", "intervention")])
+def test_wait_mode_setting(world, mode, expected, monkeypatch):
+    monkeypatch.setenv("WINDOWS_MCP_WAIT_MODE", mode)
+    assert focus.Session(world.s.owner, world.guard).wait_mode == expected
+
+
+def _press(world):
+    world.s.owner.shared_input_at = world.now
+    world.s.owner._pressed = set()
+    world.s.owner._mouse_down = set()
+
+
+def test_ten_separate_verified_clicks_get_ten_fresh_budgets(world):
+    world.fg = 7
+    for n in range(10):
+        world.now = 10 + n * 5
+        _press(world)
+        world.s.before(7, "wait")
+        assert world.now == pytest.approx(13 + n * 5)
+        assert world.s.budget == 15
+        assert world.s.resumes == n + 1
+    assert not world.s.expired
+
+
+def test_quiet_without_verified_destination_does_not_renew(world):
+    world.now = 10
+    _press(world)
+    world.s.wait_shared("wait")
+    assert world.s.budget == pytest.approx(12) and not world.s.resumes
+    for _ in range(8):
+        world.s.wait_shared("wait")
+    assert world.s.budget == pytest.approx(12)
+    world.busy_until = 60
+    with pytest.raises(focus.StopFocus, match="FOCUS_TIMEOUT"):
+        world.s.before(7, "wait")
+    assert world.now == pytest.approx(25)
+
+
+def test_continuous_input_does_not_reset_quiet_or_budget(world):
+    world.fg = 7
+    world.now = 2
+    _press(world)
+
+    def keep_clicking():
+        if world.now - world.s.owner.shared_input_at >= 1:
+            world.s.owner.shared_input_at = world.now
+
+    world.guard.check.side_effect = keep_clicking
+    with pytest.raises(focus.StopFocus, match="FOCUS_TIMEOUT"):
+        world.s.before(7, "wait")
+    assert world.now == pytest.approx(17)
+    assert world.s.expired and world.s.resumes == 0
+
+
+@pytest.mark.parametrize("change", ["moved", "access", "other", "held"])
+def test_interrupted_unsafe_target_cannot_renew(world, monkeypatch, change):
+    world.fg = 7
+    world.now = 10
+    _press(world)
+    world.s.wait_shared("wait")
+    world.moved = change == "moved"
+    if change == "access":
+        monkeypatch.setattr(focus, "input_warning", lambda _: "denied")
+    if change == "held":
+        world.s.owner._pressed.add(65)
+    with pytest.raises(focus.StopFocus):
+        world.s.before(8 if change == "other" else 7, "wait")
+    assert world.s.budget <= 12 and not world.attempts
+
+
+@pytest.mark.parametrize("jitter", [0, .012])
+def test_alt_tab_wait_uses_one_quiet_interval(world, jitter):
+    world.now = 10
+    _press(world)
+    world.busy_until = 13 + jitter
+    world.s.before(7, "wait")
+    assert world.busy_until <= world.now < 13.06
+    assert world.attempts == [(world.now, 7)] and world.s.resumes == 1
+    assert world.s.budget == 15
+
+
+def test_long_final_batch_wait_recovers_focus_before_step_ends(world, monkeypatch):
+    world.fg = 7
+    world.now = 10
+    owner = world.s.owner
+    owner.shared_input_at = world.s.last_input = 0
+    monkeypatch.setattr(batch, "escape_guard", world.guard)
+    monkeypatch.setattr(batch, "time", focus.time)
+
+    def sleep_with_one_switch(duration):
+        world.now += duration
+        if not owner.shared_input_at and world.now >= 10.2:
+            _press(world)
+            world.fg = 8
+
+    monkeypatch.setattr(batch, "_sleep_interruptible", sleep_with_one_switch)
+    cfg = {"focus": world.s}
+    batch._run_step(None, owner, {"op": "wait", "duration": 6}, ctx_cfg=cfg)
+    assert len(world.attempts) == 1 and world.fg == 7
+    assert world.attempts[0][0] - owner.shared_input_at == pytest.approx(3)
+    assert cfg["lost_context"] and world.now == pytest.approx(16)
+    assert world.s.budget == 15
 
 
 def test_recover_then_return_once(world):
@@ -113,7 +221,8 @@ def test_busy_timeout_minimizes_then_defers(world, monkeypatch):
     assert not world.attempts
 
 
-def test_absolute_budget_across_interruptions(world):
+def test_legacy_absolute_budget_across_interruptions(world):
+    world.s.wait_mode = "batch"
     world.s.before(7, "wait")
     world.busy_until = 40
     world.fg = 9

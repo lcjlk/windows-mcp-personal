@@ -342,6 +342,11 @@ class _Indicator:
                 self.generation = generation
             if active is not None:
                 self.active = active
+                if prior_active and not active:
+                    # Explicit release and physical Esc pass the same generation
+                    # check above. A stale notification cannot hide a new marker.
+                    from windows_mcp.infrastructure import activity
+                    activity.hide_pointer()
                 if not active and self.shared:
                     self.progress = coop_banner.Progress()
             if pending is not None:

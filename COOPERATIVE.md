@@ -10,16 +10,26 @@
 | WINDOWS_MCP_CONTROL | true | 启用控制协调。启动倒计时由个人配置单独设置 |
 | WINDOWS_MCP_COOPERATIVE | 1 | 操控期间只按实体 Esc 退出。移动鼠标只影响空闲计时，点击、滚轮和其他实体按键在后续步骤前触发等待。 |
 
-同窗口点击、滚轮或按键释放后，连续 3 秒没有新的点击、滚轮或按键才继续。移动鼠标不会延长同窗口的等待。失焦后每 3 秒尝试恢复，两者共用每批 15 秒等待预算。超时停止剩余操作，符合条件时才最小化。正常移动鼠标不会中断批次。协作模式禁用鼠标距离和组合键退出，实体 Esc 急停，不重放操作。
+同窗口点击、滚轮或按键释放后，连续 3 秒没有新的点击、滚轮或按键才继续。移动鼠标不会延长同窗口的等待。同一次干预的输入等待和失焦恢复共用 15 秒。核对原窗口、用户输入和权限并成功恢复后，下一次独立干预才获得新的 15 秒。超时停止剩余操作，符合条件时才最小化。正常移动鼠标不会中断批次。协作模式禁用鼠标距离和组合键退出，实体 Esc 急停，不重放操作。
 
 中间批传 return_to_client=false，末批默认尝试返回原客户端。正常兜底要求最后一次写操作结束后满 8 秒且键鼠空闲 3 秒，两段时间可重叠。独立 Wait 和 WaitFor 轮询间隔不再推迟返回，真正读取窗口时仍保护前台。批内 wait 属于当前事务，在批次结束前不会切走。新的写操作取消旧计时，用户切到其他窗口也取消正常兜底。WINDOWS_MCP_RETURN_AFTER 可设为 1–120 秒，设 0 关闭兜底。FIFO 默认排队上限仍为 45 秒。
 
 用 ControlStatus 核对 enabled、cooperative 均为 true，pointer_mode 为 virtual。任务结束调用 ControlStatus(release=true)。接管或实体 Esc 后停止，禁止重放。
 
+## r9 操作和诊断
+
+- 协作模式默认采用方案 A，WINDOWS_MCP_WAIT_MODE=intervention。用户切窗后，已满足的 3 秒安静时间计入同一次焦点恢复。轮询、持续输入、按住不放、恢复失败都不会刷新 15 秒。设置 WINDOWS_MCP_WAIT_MODE=batch 可恢复 r8 的整批累计预算。仅明确指定的 switch 或 ensure_window 可在验证本进程快捷键的松开事件后省去重复等待，自动返回仍核验真实空闲。
+- 绑定唯一窗口并用 expected_sheet、expected_cell 和 expected_before 指定粘贴起点。选区超出写入区域时先定位单个起点。派发前验证剪贴板和原值，派发后仅回读。DISPATCHED_ONCE 表示可能已写入，先检查结果，禁止重放。verified=grid:N,linked 表示已在同一原生网格中从目标表的已选中单元格完成回读。真实图表焦点仍需用 exit_chart。formula_presence 只代表公式标记和结果变化，原文核验须用 strict_formulas=true。
+- 资源管理器内先按 Ctrl+Shift+N 或 F2，再用 {"op":"rename_item","rename_from":"新建文件夹","text":"经营数据"}。只接受同一窗口的单选编辑框，先核对原名和新文本，再提交一次并验证选中项。重名冲突或确认弹窗会停止操作。
+- 顶部只有一个进度提示，虚拟指针随 DPI 调整，单击和双击有独立波纹，闲置 1.5 秒淡出。只允许完整软件窗口截图。WindowState 显式设置 diff=true 并请求附图时，30 秒内同一会话、同一窗口、位置和像素均不变才省图。diff=false 强制全量。Screenshot 和保存原图不受影响。
+- 虚拟模式默认精简回执，WINDOWS_MCP_COMPACT=0 关闭。Batch(details=true) 返回每步信息，ControlStatus(details=true) 返回完整计数和最近 64 个事件，默认显示最近 3 个事件。guard_stops、dispatched_unconfirmed、faults 分列保护拦截、已发未确认和故障。issues 包含预期的保护测试。
+- request_utf8_bytes 统计参数紧凑 JSON，response_utf8_bytes 统计文本内容，查询本身的响应从下一次可见。text_tokens_estimate 按两者字节和除以 3 向上取整估算，不含工具目录、协议、图片和推理。image_bytes 统计实际图片字节。vision_total_tokens 只记录服务商明确报告的用量。
+- 视觉仍需用户授权外发。仅显式传入目标句柄、精确标题和问题才分析完整软件窗口。默认对小字、表格和图表保留高精度，WINDOWS_MCP_VISION_DETAIL=high 可强制高精度。相同目标、原始像素、问题及配置的结果仅在进程内短暂复用。WINDOWS_MCP_VISION_CACHE_SECONDS 默认 8，范围 0–30，设 0 禁用。令牌和图像不写入日志或仓库。
+
 ## r7 协作计时与核验
 
 - 运行中的协作请求通过有效检查点更新进度。30 秒无进度仍触发卡死保护。取消、主动释放、代次失效和实体 Esc 不允许续期。连续运行 30 秒本身不会中断 Batch。
-- 批内显式等待期间检测到新的按键、滚轮或点击会进入同一批的 15 秒预算。松开后安静 3 秒恢复。超时停止余下步骤，控制权仍可显式释放。超时和物理退出分开记录。鼠标移动距离与组合键均不作为退出条件。
+- 批内显式等待期间检测到新的按键、滚轮或点击会进入本次中断的 15 秒预算。松开后安静 3 秒恢复。超时停止余下步骤，控制权仍可显式释放。超时和物理退出分开记录。鼠标移动距离与组合键均不作为退出条件。
 - ControlStatus(start_task=true) 开始一个进程内统计区间，包含这次调用。task 给出区间编号、经过毫秒数及计数差值。metrics 保留服务累计计数，issue_* 是异常分类。timing.events 的 requested_ms 是返回请求相对计时起点的时间，elapsed_ms 是确认前台或失败的时间，delay_ms 是超过目标的毫秒数。blocked_by 记录空闲或读取阻塞，lease_expirations 记录无进度超时。系统拒绝切换时仅提示，不注入激活按键。中间批继续传 return_to_client=false。
 - Excel 粘贴建议传 expected_sheet 和 expected_cell。可以加 expected_before 指定起点原值（字符串），expected_results 按行展开为每格显示值字符串，null 代表该格不追加结果检查。示例为 {"op":"paste","text":"3\t=A1*2","expected_cell":"A1","expected_sheet":"Sheet1","expected_before":"","expected_results":["3","6"]}。strict_formulas=true 要求 UIA 提供并精确匹配公式原文。若 Excel 仅暴露公式标志，严格模式可能在写入后中止，须先检查现场，禁止重放。回执区分 formula_exact 和 formula_presence。
 - 顶部提示始终从截图中排除。截图传入 expected_sheet 时会在截图前短暂重查，截图后再次核对。出现错页、无法确认的弹窗、网格原值变化或完整窗口绘制失败时停止。旧步骤不会自行重发。
@@ -91,7 +101,7 @@ await_window 仅等待同进程、同权限、精确标题且稳定的前台窗�
 
 - 关闭对话框后用 `{"op":"await_parent","timeout":3}` 等待已记录的直接所有者回到前台。适用于另存为后标题尚未知或有重名文件的情况。插件检查原弹窗已经不可见、所有者句柄、进程、创建时间和权限，并连续确认窗口稳定。无直接所有者时仍须显式指定目标。
 - 同一批先绑定主窗口，再进入它的对话框，最后只剩等待、状态或截图时，如果对话框已关闭，会自动核对原主窗口并返回 `[PARENT]`。显式 expect_window 不启用这项自动跟随。继续发送输入前请显式使用 await_parent 或 await_window。
-- 虚拟模式的 switch 和 ensure_window 按唯一句柄切换，支持恢复最小化窗口。只在空闲且身份匹配时尝试激活，共用 15 秒等待预算。未获确认时不派发下一步输入，不重放已经执行过的步骤。
+- 虚拟模式的 switch 和 ensure_window 按唯一句柄切换，支持恢复最小化窗口。只在空闲且身份匹配时尝试激活，与本次中断共用 15 秒等待预算。未获确认时不派发下一步输入，不重放已经执行过的步骤。
 - Batch 可以传入 `state_query` 和 `state_max_nodes`，直接取得符合名称筛选条件的控件编号和 rev。传入查询时返回完整匹配项，普通 return_state 仍返回增量。图表动画时可用 `screenshot_after=true, wait_settled=true` 比较完整窗口连续渲染的画面，Excel 画面持续剧烈变化时会拒绝输出。仅截图时不再为判断画面稳定重复遍历 UIA 树。
 - 资源管理器详细信息视图优先匹配原列表项。中心点未命中时仅检查同一行内的候选点，要求一致的 UIA RuntimeId、名称、类型、前台窗口和无遮挡检查。双击只调用一次默认操作。
 
@@ -99,9 +109,9 @@ await_window 仅等待同进程、同权限、精确标题且稳定的前台窗�
 
 Screenshot、Snapshot 的图像模式、WindowState 的附图和 Batch 的后置截图必须传入 window，例如 "hwnd:12345" 或唯一窗口标题。不能使用 region 或 display 截图。遇到同名窗口先读 WindowState 返回的候选句柄，再按 HWND 绑定。切换对话框后应指定该对话框。截图只绘制一个顶层窗口，不包含其他弹窗、进度提示、虚拟指针或桌面。未绑定、被最小化、窗口变化、黑帧或绘制失败时不输出截图。OCR 读取完整窗口，只对识别结果做区域过滤。
 
-ControlStatus 的 build 为 coop-3.15.8-r7，capture_policy 为 explicit_full_window_only。notice.visible 表示提示条实际可见的窗口数量。timing 中的 takeover_idle_seconds 为用户退出操控后的空闲门槛，与 auto_return_seconds 分开。events 仅保留最近 64 项计时记录，不保存输入文字。
+ControlStatus 的 build 为 coop-3.15.8-r9，capture_policy 为 explicit_full_window_only。notice.visible 表示提示条实际可见的窗口数量。timing 中的 takeover_idle_seconds 为用户退出操控后的空闲门槛，与 auto_return_seconds 分开。events 仅保留最近 64 项计时记录，不保存输入文字。
 
-metrics 是本服务进程内的累计值，重启清零。基准测试可取前后两次差值。calls 包括本次 ControlStatus 和经过工具包装器的调用，不含进入工具前被拒的请求。batches 和 images 统计 Batch 调用和实际返回图片数。issues 包含异常、保护拦截、批次暂停或中止等，需用回执区分预期测试。tool_ms 为包装器内的累积耗时，未包含对话等待和控制状态查询。resumes、timeouts、restores、parent_returns 分别统计等待恢复、等待预算耗尽、最小化恢复和已确认的父窗口返回。virtual_clicks、virtual_double_clicks 统计虚拟指针调用成功次数，业务效果仍须核验。计数器不保存输入内容或图像。
+metrics 是本服务进程内的累计值，重启清零。基准测试可取前后两次差值。calls 按 MCP 入口计数，包含本次 ControlStatus、前置拒绝和执行失败。status_calls 是其中的状态查询次数。batches 和 images 统计 Batch 调用和实际返回图片数。issues 包含异常、保护拦截、批次暂停或中止等，需用回执区分预期测试。tool_ms 为包装器内的累积耗时，未包含对话等待和控制状态查询。resumes、timeouts、restores、parent_returns 分别统计等待恢复、等待预算耗尽、最小化恢复和已确认的父窗口返回。virtual_clicks、virtual_double_clicks 统计虚拟指针调用成功次数，业务效果仍须核验。计数器不保存输入内容或图像。
 
 Batch 接受操作对象数组，也支持 [["ctrl+home", "right"]] 形式的快捷键组。点击列表项时 clicks=2 仅调用一次经复核的 UIA 默认动作。缺少默认动作或稳定标识时会停止。
 

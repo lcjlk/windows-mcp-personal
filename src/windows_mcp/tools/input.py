@@ -28,6 +28,16 @@ WaitForCondition = Literal[
     "focused_element",
 ]
 
+# A splash can briefly share an application's name with the document being opened.
+# Match complete status captions, never filenames such as "Opening.xlsx - Excel".
+_OFFICE_NAME = r"(?:Microsoft\s+)?(?:Excel|Word|PowerPoint|Outlook|Access|OneNote)"
+_OPENING = r"(?:opening|starting|loading|正在打开|正在启动|正在加载)"
+_SEPARATOR = r"[\s.…:：\-–—]*"
+_OFFICE_SPLASH = re.compile(
+    rf"(?:{_OPENING}{_SEPARATOR}{_OFFICE_NAME}|{_OFFICE_NAME}{_SEPARATOR}{_OPENING}){_SEPARATOR}",
+    re.IGNORECASE,
+)
+
 
 def _resolve_label(desktop: Any, label: int) -> list[int]:
     """Resolve a UI element label to screen coordinates."""
@@ -151,6 +161,8 @@ def _matches_wait_condition(
         active_window = getattr(desktop_state, "active_window", None)
         active_name = active_window.name if active_window else ""
         if _text_matches(active_name, expected):
+            if _OFFICE_SPLASH.fullmatch(active_name.strip()):
+                return False, f"application still opening: {active_name!r}"
             return True, f"active window matched {active_name!r}"
         return False, f"active window was {active_name!r}"
 

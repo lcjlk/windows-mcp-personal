@@ -1,7 +1,9 @@
 """Local-only desktop activity. No tool arguments or return values cross the pipe."""
+import asyncio
 import atexit
 from collections import Counter
 import contextvars
+from dataclasses import dataclass
 import itertools
 import json
 import os
@@ -52,55 +54,211 @@ _counts = Counter()
 _baseline = None
 _task_id = 0
 _task_since = 0.0
+_request = contextvars.ContextVar("mcp_metrics", default=None)
+
+
+@dataclass
+class _Request:
+    """Numbers only. Context copies share this marker with the tool worker."""
+
+    request_bytes: int
+    task_id: int | None = None
+
+
+def _json_bytes(value):
+    try:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    except (TypeError, ValueError, RecursionError):
+        # In-process fixtures may contain objects that did not arrive as MCP JSON.
+        return 0
+
+
+def _received(name, req):
+    if req is not None:
+        if req.task_id is not None:
+            return
+        req.task_id = _task_id
+        _counts["request_utf8_bytes"] += req.request_bytes
+    _counts["calls"] += 1
+    if name == "Batch":
+        _counts["batches"] += 1
+    elif name == "ControlStatus":
+        _counts["status_calls"] += 1
+
+
+def enter_call(name, arguments):
+    """Count requests before ownership checks, even when the tool never starts."""
+    req = _Request(_json_bytes(arguments if arguments is not None else {}))
+    if name != "ControlStatus":
+        with _stats_lock:
+            _received(name, req)
+    return _request.set(req)
+
+
+def leave_call(token, name, result=None, error=None):
+    req = _request.get()
+    try:
+        # Count invalid ControlStatus arguments too, without resetting the task.
+        if req.task_id is None:
+            with _stats_lock:
+                _received(name, req)
+        if error is not None:
+            code = "CANCELLED" if isinstance(error, asyncio.CancelledError) else getattr(error, "control_code", None)
+            _record_response(name, str(error), False, code)
+        else:
+            _record_response(name, getattr(result, "content", result), not getattr(result, "is_error", False))
+    finally:
+        _request.reset(token)
+
+
+def _start_task():
+    global _baseline, _task_id, _task_since
+    _baseline = _counts.copy()
+    _task_id += 1
+    _task_since = time.monotonic()
 
 
 def start_task():
-    global _baseline, _task_id, _task_since
     with _stats_lock:
-        _baseline = _counts.copy()
-        _task_id += 1
-        _task_since = time.monotonic()
+        _start_task()
 
 
-def task_metrics():
+def status_requested(start):
+    # Start only after FastMCP validates arguments. Include the current request
+    # in the snapshot. Its response size becomes known on the next call.
+    with _stats_lock:
+        if start:
+            _start_task()
+        _received("ControlStatus", _request.get())
+
+
+def task_metrics(*, brief=False):
     with _stats_lock:
         if _baseline is None:
             return None
-        return {"id": _task_id, "elapsed_ms": round((time.monotonic() - _task_since)*1000), "metrics": {k: v - _baseline[k] for k, v in _counts.items()}}
+        delta = {k: v - _baseline[k] for k, v in _counts.items()}
+        return {"id": _task_id, "elapsed_ms": round((time.monotonic() - _task_since)*1000),
+                "metrics": _summary(delta, brief)}
+
+
+def _accumulate(delta):
+    _counts.update(delta)
+    # A long call can complete after a new start_task. It belongs to the
+    # lifetime totals, but must not add an orphan response to the new task.
+    req = _request.get()
+    if _baseline is not None and req and req.task_id is not None and req.task_id != _task_id:
+        _baseline.update(delta)
 
 
 def count(event, amount=1):
     with _stats_lock:
-        _counts[event] += amount
+        _accumulate({event: amount})
+
+
+_GUARDS = (
+    "USER_CONTROL", "TAKEOVER_PENDING", "CONTROL_DENIED", "PHYSICAL_INPUT_HELD",
+    "CONTROL_PREEMPTED", "ESC_ABORT", "CANCELLED", "FOCUS_TIMEOUT", "PASTE_UNCONFIRMED",
+    "CONTEXT_LOST", "POPUP_FOCUS", "VIEW_MISMATCH", "FOCUS_CHANGED", "TARGET_CHANGED",
+    "VIRTUAL_POINTER", "WINDOW_AMBIGUOUS", "WINDOW_TIMEOUT", "EXCEL_NAME_CONFLICT",
+    "WINDOW_BUSY", "WINDOW_ONLY", "WINDOW_REQUIRED", "QUEUE_BUSY", "QUEUE_FULL",
+    "QUEUE_TIMEOUT", "REVIEW_CANCELLED", "REVIEW_EXPIRED", "ACCESS_UNKNOWN", "UIPI",
+)
+_CODES = _GUARDS + (
+    "CONTROL_UNAVAILABLE", "INPUT_FAILED", "WINDOW_CAPTURE_FAILED", "VISION_ERROR",
+    "REVIEW_FAILED", "INVALID_ARGUMENT",
+)
+_FAILURE_PREFIXES = ("Error", *(f"[{code}]" for code in _CODES))
+
+
+def _issue(name, value, completed, code):
+    head = value.partition("\n")[0]
+    failed = not completed or head.startswith(_FAILURE_PREFIXES)
+    if name in {"Screenshot", "Snapshot"} and head.startswith('["Error capturing screenshot:'):
+        # The image tools serialize some errors as a one-element JSON array.
+        failed = True
+    if name == "Batch":
+        failed |= (any(s in head for s in ("Batch 中止", "Batch 暂停", "Batch 部分失败"))
+                   or "\n后置截图失败:" in value or "\n[State 抓取失败:" in value)
+    if not failed:
+        return None
+    # Use only fixed labels. Never derive metric keys from the caller's data.
+    if code not in _CODES:
+        code = next((key for key in _CODES if f"[{key}]" in value), "OTHER")
+    if "[DISPATCHED_ONCE]" in value:
+        return code, "dispatched_unconfirmed"
+    if code == "OTHER" and name == "Batch" and ("steps[" in head or "快捷键无效" in head):
+        return "INVALID_ARGUMENT", "guard_stops"
+    if code in _GUARDS or "Batch 暂停" in head:
+        return code, "guard_stops"
+    return code, "faults"
+
+
+def _record_response(name, result, completed, code=None):
+    """Measure MCP content once. Exclude protocol wrappers and duplicate structuredContent."""
+    from fastmcp.utilities.types import Image
+    text_bytes = image_bytes = images = 0
+    first = None
+    for part in result if isinstance(result, list) else (result,):
+        if isinstance(part, Image):
+            images += 1
+            image_bytes += len(part.data or b"")
+        elif getattr(part, "type", None) == "image" and isinstance(getattr(part, "data", None), str):
+            # MCP uses unwrapped base64. Account for padding without decoding a screenshot.
+            images += 1
+            data = part.data
+            image_bytes += len(data) * 3 // 4 - data.endswith("=") - data.endswith("==")
+        else:
+            text = part if isinstance(part, str) else getattr(part, "text", None)
+            if isinstance(text, str):
+                text_bytes += len(text.encode("utf-8", errors="replace"))
+                if first is None:
+                    first = text
+            elif isinstance(part, dict):
+                text_bytes += _json_bytes(part)
+    issue = _issue(name, first or "", completed, code)
+    delta = dict(responses=1, response_utf8_bytes=text_bytes, images=images,
+                 image_bytes=image_bytes, issues=int(bool(issue)))
+    if issue:
+        category, group = issue
+        delta["issue_" + category] = delta[group] = 1
+    with _stats_lock:
+        _accumulate(delta)
 
 
 def record_result(tool, result, completed, elapsed_ms):
-    """Local counters only. Never retain arguments, text, window names or images."""
-    from fastmcp.utilities.types import Image
-    parts = result if isinstance(result, list) else [result]
-    value = parts[0] if parts and isinstance(parts[0], str) else ""
-    head = value.partition("\n")[0]
-    failed = not completed or head.startswith(("Error", "[REVIEW_FAILED]", "[VISION_ERROR]", "[TARGET_CHANGED]",
-                                              "[FOCUS_CHANGED]", "[FOCUS_TIMEOUT]", "[ESC_ABORT]"))
-    batch = tool == "Batch-Tool"
-    if batch:
-        failed |= (any(s in head for s in ("Batch 中止", "Batch 暂停", "Batch 部分失败"))
-                   or "\n后置截图失败:" in value or "\n[State 抓取失败:" in value)
+    """Retain direct invocation support. With MCP, only the gate counts replies."""
+    name = tool.removesuffix("-Tool")
     with _stats_lock:
-        if failed:
-            category = next((code for code in ("ESC_ABORT", "FOCUS_TIMEOUT", "PASTE_UNCONFIRMED",
-                "CONTEXT_LOST", "POPUP_FOCUS", "VIEW_MISMATCH", "FOCUS_CHANGED", "TARGET_CHANGED",
-                "VIRTUAL_POINTER", "WINDOW_AMBIGUOUS", "WINDOW_TIMEOUT", "VISION_ERROR",
-                "EXCEL_NAME_CONFLICT", "WINDOW_CAPTURE_FAILED", "WINDOW_BUSY")
-                if "[" + code + "]" in value), "OTHER")
-            _counts["issue_" + category] += 1
-        _counts.update(calls=1, batches=int(batch), images=sum(isinstance(p, Image) for p in parts),
-                       issues=int(failed), tool_ms=elapsed_ms)
+        _accumulate({"tool_ms": elapsed_ms})
+        if _request.get() is not None:
+            return
+        _received(name, None)
+    _record_response(name, result, completed)
 
 
-def metrics():
+_REQUIRED = ("calls", "batches", "images", "issues", "status_calls")
+
+
+def _summary(values, brief):
+    # A local heuristic only. Model-reported vision tokens stay separate.
+    for name in _REQUIRED:
+        values.setdefault(name, 0)
+    size = values.get("request_utf8_bytes", 0) + values.get("response_utf8_bytes", 0)
+    values["text_tokens_estimate"] = (size + 2) // 3
+    if brief:
+        return {k: v for k, v in values.items() if v or k in _REQUIRED}
+    return values
+
+
+def metrics(*, brief=False):
     with _stats_lock:
-        return {key: _counts[key] for key in (
+        values = {key: _counts[key] for key in (
+            "status_calls", "responses", "request_utf8_bytes", "response_utf8_bytes", "image_bytes",
+            "guard_stops", "dispatched_unconfirmed", "faults", "paste_linked_grid",
+            "explorer_renames", "rename_rechecks", "rename_unconfirmed",
+            "vision_requests", "vision_cache_hits", "vision_upload_bytes", "vision_429",
+            "vision_timeouts", "vision_usage_reports", "vision_prompt_tokens",
+            "vision_completion_tokens", "vision_total_tokens",
             "calls", "batches", "images", "issues", "tool_ms", "resumes", "timeouts",
             "restores", "parent_returns", "virtual_clicks", "virtual_double_clicks",
             "paste_verified", "paste_unverified", "paste_rejected", "clipboard_restore_skipped",
@@ -109,13 +267,15 @@ def metrics():
             "formula_exact", "formula_presence", "paste_focus_rechecks",
             "ribbon_stops", "ribbon_resets", "excel_conflicts", "excel_instances", "sheet_renames", "excel_redraws",
             "chart_grid_navigation", "chart_grid_returns",
-            "paste_readback_rechecks", "paste_readback_recoveries",
+            "paste_readback_rechecks", "paste_readback_recoveries", "paste_foreground_recoveries",
             "paste_after_dispatch_unconfirmed", "clipboard_busy_rechecks",
             *(k for k in _counts if k.startswith("issue_")))}
+        return _summary(values, brief)
 
 
 def compact():
-    return os.getenv("WINDOWS_MCP_COMPACT", "0") == "1"
+    default = "1" if os.getenv("WINDOWS_MCP_POINTER") == "virtual" else "0"
+    return os.getenv("WINDOWS_MCP_COMPACT", default) == "1"
 
 
 def _worker():
@@ -164,6 +324,12 @@ atexit.register(_events.put, None)
 def pointer(x, y, *, clicked=False):
     if os.getenv("WINDOWS_MCP_PROGRESS") == "1":
         _emit(("pointer", x, y, clicked))
+
+
+def hide_pointer():
+    """Stop feedback without starting a helper or waiting inside the lease lock."""
+    if _thread is not None and _thread.is_alive():
+        _events.put(("pointer_hide",))
 
 
 def begin(tool):

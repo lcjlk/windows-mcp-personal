@@ -39,6 +39,7 @@ def diagnostics(owner):
     with _event_lock:
         events = list(_events)
     return dict(resume_idle_seconds=INTERVAL, batch_wait_limit_seconds=LIMIT,
+                wait_mode=wait_mode(),
                 auto_return_seconds=return_after(), takeover_idle_seconds=owner.idle_timeout_seconds,
                 last_input_monotonic_ms=round(owner.shared_input_at*1000),
                 last_input_kind=owner.shared_input_kind,
@@ -52,6 +53,12 @@ READS = frozenset({"WindowState-Tool", "State-Tool"})
 STANDALONE = frozenset({"Click-Tool", "Type-Tool", "Shortcut-Tool", "Scroll-Tool", "Move-Tool"})
 
 
+def wait_mode():
+    """Use an independent budget per safe recovery unless r8 compatibility is requested."""
+    value = os.getenv("WINDOWS_MCP_WAIT_MODE", "intervention").strip().lower()
+    return "batch" if value == "batch" else "intervention"
+
+
 def return_after():
     try:
         return max(0, min(120, int(os.getenv("WINDOWS_MCP_RETURN_AFTER", "8"))))
@@ -63,23 +70,38 @@ class StopFocus(RuntimeError):
     pass
 
 
+def _buttons_up():
+    return not any(
+        ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000
+        for k in (1, 2, 4, 5, 6, 16, 17, 18, 91, 92)
+    )
+
+
 def idle():
     """Last input includes movement, wheel and keys, including some synthetic input."""
     try:
         elapsed = (win32api.GetTickCount() - win32api.GetLastInputInfo()) & 0xFFFFFFFF
-        return elapsed >= INTERVAL * 1000 and not any(
-            ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000
-            for k in (1, 2, 4, 5, 6, 16, 17, 18, 91, 92)
-        )
+        return elapsed >= INTERVAL * 1000 and _buttons_up()
     except OSError, gui.error:
         return False
 
 
-def activate(hwnd, deadline=None):
+def _only_own_shortcut(owner):
+    """Never use for a fallback, return-to-client, or involuntary focus loss."""
+    if owner is None:
+        return False
+    try:
+        proof = getattr(owner, "last_input_was_shortcut", None)
+        return bool(proof and proof(win32api.GetLastInputInfo(), INTERVAL) is True and _buttons_up())
+    except (OSError, gui.error):
+        return False
+
+
+def activate(hwnd, deadline=None, *, shortcut_owner=None):
     if gui.GetForegroundWindow() == hwnd and not gui.IsIconic(hwnd):
         return True
     try:
-        if not idle():
+        if not idle() and not _only_own_shortcut(shortcut_owner):
             return False
         # Respect the foreground lock. Never inject Alt, click or attach input queues.
         restoring = gui.IsIconic(hwnd)
@@ -393,7 +415,9 @@ class Session:
         self.client = ai_client.locate(activity.client_name.get()) if enabled else None
         self.should_return = should_return and enabled
         self.return_enabled = enabled
+        self.wait_mode = wait_mode()
         self.budget = LIMIT
+        self._pause_start = None
         self.target = None
         self.parent = None
         self.resumes = 0
@@ -403,7 +427,7 @@ class Session:
 
     def timeout(self, reason, start):
         self.expired = True
-        trace("timeout", reason=reason, budget_s=LIMIT,
+        trace("timeout", reason=reason, budget_s=LIMIT, wait_mode=self.wait_mode,
               elapsed_ms=round((time.monotonic()-start)*1000),
               cumulative_ms=round((LIMIT-self.budget+time.monotonic()-start)*1000),
               last_input_ms=round(getattr(self.owner, "shared_input_at", 0)*1000)
@@ -419,6 +443,29 @@ class Session:
         self.target = window_key(hwnd)
         self.parent = dialog_owner(self.target[0])
 
+    def _verified_resume(self, hwnd):
+        """Only a confirmed destination ends a pause; polling never renews it."""
+        if self._pause_start is None:
+            return
+        self.checkpoint()
+        if self.expired or not self.budget:
+            raise StopFocus("[FOCUS_TIMEOUT] 已用完等待预算，未继续。")
+        if (gui.GetForegroundWindow() != hwnd or input_warning(hwnd)
+                or self._input_active()):
+            raise StopFocus("[FOCUS_CHANGED] 恢复时焦点、权限或用户输入变化，未继续。")
+        self._pause_start = None
+        if self.wait_mode == "intervention":
+            self.budget = LIMIT
+
+    def _input_active(self):
+        stamp = getattr(self.owner, "shared_input_at", 0)
+        return bool(isinstance(stamp, (float, int)) and stamp and (
+            time.monotonic() - stamp < INTERVAL or self.owner._pressed or self.owner._mouse_down
+        ))
+
+    def _charge(self, start):
+        self.budget = max(0, self.budget - (time.monotonic() - start))
+
     def switch_to(self, hwnd, title, op):
         """Explicit switch or initial restore. Only activation can be retried."""
         self.checkpoint()
@@ -426,6 +473,7 @@ class Session:
         start = time.monotonic()
         deadline = start + self.budget
         attempts = 0
+        resumed = False
         restored = bool(gui.IsIconic(hwnd))
         try:
             while time.monotonic() < deadline:
@@ -435,22 +483,42 @@ class Session:
                         or input_warning(hwnd)):
                     raise StopFocus("[TARGET_CHANGED] 切换目标、标题或权限发生变化。")
                 ready = gui.GetForegroundWindow() == hwnd and not gui.IsIconic(hwnd)
-                if ready or (idle() and activate(hwnd, deadline)):
+                # GetLastInputInfo also advances for our own shortcuts. The
+                # exception is limited to explicit, verified switches.
+                active = ready
+                requested = False
+                if not ready and not self._input_active():
+                    if idle():
+                        requested = True
+                        active = activate(hwnd, deadline)
+                    elif _only_own_shortcut(self.owner):
+                        requested = True
+                        active = activate(hwnd, deadline, shortcut_owner=self.owner)
+                if active:
                     self.checkpoint()
                     key, current = window_key(hwnd)
                     if (key[:4] != stamp or current != title or gui.GetForegroundWindow() != hwnd
-                            or input_warning(hwnd)):
+                            or input_warning(hwnd) or self._input_active()):
                         raise StopFocus("[TARGET_CHANGED] 切换后窗口身份不匹配。")
+                    if time.monotonic() >= deadline:
+                        break
                     if restored:
                         trace("restore", elapsed_ms=round((time.monotonic()-start)*1000))
                     if attempts:
                         trace("switch_resume", elapsed_ms=round((time.monotonic()-start)*1000))
                         self.resumes += 1
                         activity.nested(op)
+                    self._verified_resume(hwnd)
+                    resumed = True
                     return
                 attempts += 1
-                due = min(deadline, time.monotonic() + INTERVAL)
-                activity.waiting(deadline - time.monotonic())
+                if self._pause_start is None:
+                    self._pause_start = start
+                # A busy desktop is polled without activation. An actual
+                # denied request still backs off for the full interval.
+                due = min(deadline, time.monotonic() + (INTERVAL if requested else .05))
+                if attempts == 1 or requested or attempts % 20 == 0:
+                    activity.waiting(deadline - time.monotonic())
                 while (remaining := due - time.monotonic()) > 0:
                     self.checkpoint()
                     time.sleep(min(.05, remaining))
@@ -458,19 +526,19 @@ class Session:
             self.target = None
             self.parent = None
             self.timeout("switch", start)
-            raise StopFocus("[FOCUS_TIMEOUT] 切换未获确认，已用完本批等待预算。")
+            raise StopFocus("[FOCUS_TIMEOUT] 切换未获确认，已用完等待预算。")
         finally:
-            if attempts or restored:
-                self.budget = max(0, self.budget - (time.monotonic() - start))
+            if (attempts or restored) and (not resumed or self.wait_mode == "batch"):
+                self._charge(start)
 
     def wait_shared(self, op):
-        """Charge cooperative pauses and focus recovery to the same batch budget."""
+        """Charge the pause and any subsequent focus recovery to one budget."""
         stamp = getattr(self.owner, "shared_input_at", 0)
-        if not isinstance(stamp, (float, int)) or not stamp:
-            return
-        if time.monotonic() - stamp >= INTERVAL and not self.owner._pressed and not self.owner._mouse_down:
+        if not self._input_active():
             return
         start = time.monotonic()
+        if self._pause_start is None:
+            self._pause_start = start
         deadline = start + self.budget
         kind = getattr(self.owner, "shared_input_kind", "")
         trace("input_pause", input_ms=round(stamp*1000), kind=kind if isinstance(kind, str) else "",
@@ -484,17 +552,22 @@ class Session:
                     refresh = now + 1
                 if (now - self.owner.shared_input_at >= INTERVAL
                         and not self.owner._pressed and not self.owner._mouse_down):
-                    trace("input_resume", elapsed_ms=round((now-start)*1000),
+                    # A quiet user who switched away is only half a recovery.
+                    # Report one resume after the correct window is confirmed.
+                    displaced = self.target and gui.GetForegroundWindow() != self.target[0][0]
+                    trace("input_quiet" if displaced else "input_resume",
+                          elapsed_ms=round((now-start)*1000),
                           quiet_ms=round((now-self.owner.shared_input_at)*1000))
-                    self.resumes += 1
-                    activity.nested(op)
+                    if not displaced:
+                        self.resumes += 1
+                        activity.nested(op)
                     return
                 remaining = INTERVAL - (now - self.owner.shared_input_at)
                 time.sleep(min(.05, deadline - now, remaining if remaining > 0 else .05))
             self.timeout("input", start)
             raise StopFocus("[FOCUS_TIMEOUT] 用户持续操作，累计等待已达 15 秒。")
         finally:
-            self.budget = max(0, self.budget - (time.monotonic() - start))
+            self._charge(start)
 
     def before(self, hwnd, op):
         self.checkpoint()
@@ -511,6 +584,9 @@ class Session:
             current, current_title = window_key(hwnd)
             if original[:4] != current[:4]:
                 raise StopFocus("[TARGET_CHANGED] 原进程已更换。")
+            if self._pause_start is not None and (current, current_title) != self.target:
+                raise StopFocus("[TARGET_CHANGED] 暂停期间目标窗口已变化，请重新核对。")
+            self._verified_resume(hwnd)
             # Title and layout can legitimately change during uninterrupted work.
             self.target = current, current_title
             return
@@ -527,22 +603,36 @@ class Session:
         check_popup()
         trace("focus_pause")
         start = time.monotonic()
+        shared_pause = self._pause_start is not None
+        if self._pause_start is None:
+            self._pause_start = start
         deadline = start + self.budget
+        resumed = False
         try:
-            next_check = start + INTERVAL
+            # Alt+Tab already spent its quiet interval in wait_shared().
+            # A focus loss without user input still waits three seconds.
+            next_check = start if shared_pause else start + INTERVAL
+            refresh = start
             while self.budget > 0:
                 now = time.monotonic()
                 if now >= deadline:
                     break
-                activity.waiting(deadline - now)
+                if now >= refresh:
+                    activity.waiting(deadline - now)
+                    refresh = now + INTERVAL
                 due = min(deadline, next_check)
                 while (remaining := due - time.monotonic()) > 0:
                     self.checkpoint()
                     check_popup()
-                    if gui.GetForegroundWindow() == hwnd and window_key(hwnd) == self.target and idle():
+                    if (gui.GetForegroundWindow() == hwnd and window_key(hwnd) == self.target
+                            and idle() and not self._input_active()):
                         if input_warning(hwnd):
                             raise StopFocus("[TARGET_CHANGED] 窗口权限已变化。")
-                        trace("focus_resume", elapsed_ms=round((time.monotonic()-start)*1000))
+                        total = time.monotonic() - self._pause_start
+                        self._verified_resume(hwnd)
+                        resumed = True
+                        trace("focus_resume", elapsed_ms=round((time.monotonic()-start)*1000),
+                              total_ms=round(total*1000))
                         self.resumes += 1
                         activity.nested(op)
                         return
@@ -551,8 +641,14 @@ class Session:
                 if next_check > deadline or time.monotonic() > deadline + 0.1:
                     break
                 next_check += INTERVAL
-                if not idle() or time.monotonic() >= deadline:
+                if self._input_active() or not idle() or time.monotonic() >= deadline:
+                    # GetLastInputInfo uses a coarser Win32 clock. A one-tick
+                    # disagreement must not charge another full quiet period.
+                    if shared_pause or self._input_active():
+                        shared_pause = True
+                        next_check = time.monotonic() + .04
                     continue
+                check_popup()
                 if gui.IsIconic(hwnd):
                     unchanged = (window_stamp(hwnd) == original[:4] and gui.GetWindowText(hwnd) == title
                                  and gui.IsWindowEnabled(hwnd) and gui.IsWindowVisible(hwnd))
@@ -566,18 +662,23 @@ class Session:
                 if not activate(hwnd, deadline):
                     continue
                 self.checkpoint()
-                if not idle() or gui.GetForegroundWindow() != hwnd:
+                if not idle() or self._input_active() or gui.GetForegroundWindow() != hwnd:
                     continue
                 if window_key(hwnd) != self.target:
                     raise StopFocus("[TARGET_CHANGED] 恢复后窗口已变化。")
-                trace("focus_resume", elapsed_ms=round((time.monotonic()-start)*1000))
+                total = time.monotonic() - self._pause_start
+                self._verified_resume(hwnd)
+                resumed = True
+                trace("focus_resume", elapsed_ms=round((time.monotonic()-start)*1000),
+                      total_ms=round(total*1000))
                 self.resumes += 1
                 activity.nested(op)
                 return
             self.timeout("focus", start)
             raise StopFocus("[FOCUS_TIMEOUT] 累计等待已达 15 秒，未执行下一步。")
         finally:
-            self.budget = max(0, self.budget - (time.monotonic() - start))
+            if not resumed or self.wait_mode == "batch":
+                self._charge(start)
 
     def _settle(self):
         # The final keyboard shortcut also advances GetLastInputInfo. Give it a

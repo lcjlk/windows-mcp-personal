@@ -21,10 +21,8 @@ def register(mcp, *, get_desktop, get_analytics):
             openWorldHint=False,
         ),
     )
-    def control_status_tool(release: bool = False, start_task: bool = False) -> dict:
-        if start_task:
-            activity.start_task()
-        activity.count("calls")
+    def control_status_tool(release: bool = False, start_task: bool = False, details: bool = False) -> dict:
+        activity.status_requested(start_task)
         controller = get_controller()
         status = controller.release() if release else controller.status()
         worker = uia_worker_status()
@@ -38,16 +36,21 @@ def register(mcp, *, get_desktop, get_analytics):
         if operation_queue.enabled:
             status = {**status, "desktop_queue": operation_queue.shared().status()}
         from windows_mcp import vision
+        brief = activity.compact() and not details
+        timing = focus_recovery.diagnostics(controller) if hasattr(controller, "shared_input_at") else {}
+        if brief and len(timing.get("events", [])) > 3:
+            timing["events_omitted"] = len(timing["events"]) - 3
+            timing["events"] = timing["events"][-3:]
         return {
             **status,
-            "build": "coop-3.15.8-r8",
+            "build": "coop-3.15.8-r9",
             "vision": vision.status(),
-            "task": activity.task_metrics(),
+            "task": activity.task_metrics(brief=brief),
             "consent_countdown_seconds": getattr(controller, "consent_countdown_seconds", None),
-            "metrics": activity.metrics(),
+            "metrics": activity.metrics(brief=brief),
             "notice": control_overlay.notice_status(),
             "capture_policy": "explicit_full_window_only",
-            "timing": focus_recovery.diagnostics(controller) if hasattr(controller, "shared_input_at") else {},
+            "timing": timing,
             "cooperative": bool(status.get("enabled") and os.getenv("WINDOWS_MCP_COOPERATIVE") == "1"),
             "pointer_mode": os.getenv("WINDOWS_MCP_POINTER", "system"),
             "ui_busy": worker["busy"],

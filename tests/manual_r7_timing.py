@@ -23,24 +23,27 @@ async def main():
     env = {
         **os.environ,
         **server["env"],
-        "WINDOWS_MCP_CLIENT": "chatgpt",
+        "WINDOWS_MCP_CLIENT": os.getenv("TEST_HOST", "chatgpt"),
         "ANONYMIZED_TELEMETRY": "false",
     }
     command = (
         server["command"]
         if "--installed" in sys.argv
-        else str(Path(".venv/Scripts/windows-mcp.exe").resolve())
+        else sys.executable
     )
-    params = StdioServerParameters(command=command, args=server["args"], env=env)
-    host = locate("chatgpt")
-    assert host and host.tag == "chatgpt"
+    params = StdioServerParameters(command=command, args=server["args"] if "--installed" in sys.argv else ["-m", "windows_mcp", *server["args"]], env=env)
+    host = locate(os.getenv("TEST_HOST", "chatgpt"))
+    assert host and host.tag == os.getenv("TEST_HOST", "chatgpt")
     async with stdio_client(params) as streams, ClientSession(*streams) as client:
         await client.initialize()
 
         async def call(name, **kw):
             r = await client.call_tool(name, kw)
             msg = r.content[0].text
-            assert not r.is_error and "ESC_ABORT" not in msg, msg
+            ambiguous = name == "WindowState" and "[WINDOW_AMBIGUOUS]" in msg
+            if (r.is_error and not ambiguous) or (name != "ControlStatus" and any(
+                    tag in msg for tag in ("ESC_ABORT", "USER_CONTROL", "FOCUS_TIMEOUT"))):
+                raise RuntimeError(msg[:160])
             if name != "ControlStatus":
                 print(name, msg[:260], flush=True)
             return msg
@@ -51,7 +54,7 @@ async def main():
                 info["build"], info["cooperative"], info["pointer_mode"], info["vision"], flush=True
             )
             assert (
-                info["build"].endswith("r8")
+                info["build"].endswith("r9") and info["state"] == "ready"
                 and info["cooperative"]
                 and info["pointer_mode"] == "virtual"
             )
@@ -70,6 +73,23 @@ async def main():
                     vision_query="只读出窗口内唯一按钮上的英文文字。",
                 )
                 assert "open dialog" in observation.lower() and "Vision=ON" in observation
+                cached = await call("Screenshot", window=handle, vision_title=fixture.title,
+                                    vision_query="只读出窗口内唯一按钮上的英文文字。")
+                assert "open dialog" in cached.lower()
+                stats = json.loads(await call("ControlStatus",details=True))
+                assert stats["task"]["metrics"]["vision_cache_hits"] >= 1
+            if "--switches" in sys.argv:
+                gui.ShowWindow(fixture.other, 4)
+                gui.SetWindowText(fixture.other, fixture.title)
+                other = f"hwnd:{fixture.other}"
+                assert "WINDOW_AMBIGUOUS" in await call("WindowState", window=fixture.title)
+                start = time.monotonic()
+                report = await call("Batch", window=handle, return_to_client=False,
+                                    steps=[["right"], dict(op="switch", name=other),
+                                           ["left"], dict(op="switch", name=handle)] * 10)
+                print("40 switches and keys", round(time.monotonic() - start, 3), flush=True)
+                assert "40/40" in report and gui.GetForegroundWindow() == fixture.root
+                gui.ShowWindow(fixture.other, 0)
             start = time.monotonic()
             if "--short" not in sys.argv:
                 report = await call(

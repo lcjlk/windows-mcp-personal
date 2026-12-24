@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+import hashlib
 import io
 import logging
 import time
@@ -22,11 +23,11 @@ from typing import Any, NamedTuple
 from fastmcp import Context
 from fastmcp.utilities.types import Image
 from mcp.types import ToolAnnotations
-from windows_mcp.desktop import excel_guard, window_capture
+from windows_mcp.desktop import excel_guard, focus_recovery, window_capture
 
 from windows_mcp import uia
 from windows_mcp.desktop.virtual_pointer import runtime_key
-from windows_mcp.desktop.text_finder import escape_guard
+from windows_mcp.desktop.text_finder import EscapeAbortedError, escape_guard
 from windows_mcp.desktop.window_access import input_warning
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import activity, with_analytics
@@ -42,11 +43,13 @@ class _WindowSnapshot(NamedTuple):
     title: str
     region: list[int] | None
     query: str
+    stamp: tuple | None
 
 
 _CACHE_LIMIT = 32
 _CACHE_LOCK = Lock()
 _CACHE: OrderedDict[int, _WindowSnapshot] = OrderedDict()
+_IMAGE_BASELINES: OrderedDict[tuple, tuple] = OrderedDict()
 _LAST_HWND: int | None = None
 _REV_SEQ = 0
 
@@ -136,7 +139,8 @@ def find_matching_windows(window: str) -> list[dict[str, Any]]:
     fg = int(user32.GetForegroundWindow() or 0)
     if any(t.startswith("hwnd:") for t in targets):
         value = targets[0][5:]
-        if len(targets) != 1 or not value.isdecimal() or not 0 < int(value) <= 0xffffffff:
+        if (len(targets) != 1 or not 1 <= len(value) <= 10 or not value.isascii()
+                or not value.isdecimal() or not 0 < int(value) <= 0xffffffff):
             raise ValueError("使用单个十进制窗口句柄，例如 hwnd:12345")
         h = int(value)
         if (not user32.IsWindowVisible(h) or _is_window_cloaked(h)
@@ -181,19 +185,63 @@ def resolve_window_hwnd(window: str | None = None) -> tuple[int, str, tuple[int,
         return hwnd, _get_window_title(hwnd), _get_window_rect(hwnd)
 
     found = find_matching_windows(window)
+    # Only a title that has not yet resolved may be polled. Never rediscover
+    # a vanished HWND by title or wait for an ambiguous name to become unique.
+    if not found and not window.strip().casefold().startswith("hwnd:"):
+        for delay in (.02, .04, .06):
+            escape_guard.check()
+            if activity.cancelled():
+                raise RuntimeError("[CANCELLED] 已取消等待窗口。")
+            time.sleep(delay)
+            escape_guard.check()
+            found = find_matching_windows(window)
+            if found:
+                break
     if not found:
         raise RuntimeError(f"未找到标题包含 {window!r} 的可见窗口。")
     if len(found) != 1:
         choices = [(f"hwnd:{w.get('hwnd')}", w.get("pid"), w.get("is_fg")) for w in found[:8]]
         raise RuntimeError(f"[WINDOW_AMBIGUOUS] {window!r} 请指定 window='hwnd:编号' (句柄,PID,前台) {choices}")
     top = found[0]
+    if "pid" in top and (not top["pid"] or _get_window_pid(top["hwnd"]) != top["pid"]):
+        raise RuntimeError("[TARGET_CHANGED] 窗口已关闭或目标进程变化。")
     return top["hwnd"], top["title"], top["rect"]
+
+
+def _state_stamp(hwnd, title):
+    """Bind a read even for disabled owners. This stamp never authorizes input."""
+    stamp = focus_recovery.window_stamp(hwnd)
+    if _get_window_title(hwnd) != title:
+        raise RuntimeError("[TARGET_CHANGED] 目标窗口标题变化，请刷新 WindowState。")
+    return stamp
+
+
+def _live_snapshot(hwnd, rev=None):
+    with _CACHE_LOCK:
+        snapshot = _CACHE.get(hwnd)
+    if not snapshot or not snapshot.stamp or (rev is not None and snapshot.rev != int(rev)):
+        return None
+    try:
+        current = _state_stamp(hwnd, snapshot.title) == snapshot.stamp
+    except (RuntimeError, OSError):
+        current = False
+    with _CACHE_LOCK:
+        if snapshot is not _CACHE.get(hwnd):
+            return None
+        if current:
+            return snapshot
+        # Retain only the high-water mark so a stale number without a revision
+        # cannot alias an element of the replacement window.
+        _CACHE[hwnd] = snapshot._replace(stamp=None, signatures={}, elements={}, rev=0)
+    return None
 
 
 def get_window_capture_region(window: str | None = None) -> list[int] | None:
     """获取目标窗口及其同进程可见弹窗/菜单的合并截图矩形。"""
     try:
         hwnd, _, base_rect = resolve_window_hwnd(window)
+    except EscapeAbortedError:
+        raise
     except Exception:
         return None
     if base_rect is None:
@@ -241,20 +289,17 @@ def get_cached_element(
     if window:
         try:
             hwnd, _, _ = resolve_window_hwnd(window)
+        except EscapeAbortedError:
+            raise
         except Exception:
             return None
-    with _CACHE_LOCK:
-        target = hwnd if window else _LAST_HWND
-        snapshot = _CACHE.get(target) if target is not None else None
-    if snapshot is None or (rev is not None and snapshot.rev != int(rev)):
-        return None
-    return snapshot.elements.get(int(index))
+    snapshot = _live_snapshot(hwnd if window else _LAST_HWND, rev)
+    return snapshot.elements.get(int(index)) if snapshot else None
 
 
 def get_last_rev(hwnd: int) -> int:
-    with _CACHE_LOCK:
-        snapshot = _CACHE.get(hwnd)
-        return snapshot.rev if snapshot else 0
+    snapshot = _live_snapshot(hwnd)
+    return snapshot.rev if snapshot else 0
 
 
 def _detect_patterns(ctrl: Any) -> tuple[list[str], dict[str, Any]]:
@@ -538,6 +583,19 @@ def _rows(elements, prefix=""):
     return rows
 
 
+def _publish_snapshot(hwnd, snapshot):
+    global _LAST_HWND
+    with _CACHE_LOCK:
+        latest = _CACHE.get(hwnd)
+        if latest and latest.rev > snapshot.rev:
+            raise RuntimeError("[TARGET_CHANGED] 同窗口已有更新的 WindowState。")
+        _LAST_HWND = hwnd
+        _CACHE[hwnd] = snapshot
+        _CACHE.move_to_end(hwnd)
+        if len(_CACHE) > _CACHE_LIMIT:
+            _CACHE.popitem(last=False)
+
+
 def capture_window_state_text(
     window: str | None = None,
     *,
@@ -547,34 +605,38 @@ def capture_window_state_text(
     settle_timeout: float = 1.5,
     update_cache: bool = True,
     query: str | None = None,
+    capture_target: window_capture.Target | None = None,
+    pending: list[_WindowSnapshot] | None = None,
 ) -> tuple[str, int, list[int] | None]:
     """抓取目标窗口精简 UIA 树；update_cache=True 时才更新交付给模型的基线与 rev。"""
-    global _LAST_HWND, _REV_SEQ
+    global _REV_SEQ
     t0 = time.perf_counter()
     hwnd, title, _ = resolve_window_hwnd(window)
-    region = get_window_capture_region(window)
+    stamp = _state_stamp(hwnd, title)
+    if capture_target and (capture_target.key[:4] != stamp or capture_target.title != title):
+        raise RuntimeError("[TARGET_CHANGED] 窗口与截图绑定不一致。")
+    region = list(capture_target.rect) if capture_target else get_window_capture_region(f"hwnd:{hwnd}")
     clamped_max = max(20, min(500, int(max_nodes)))
 
     elements, sig_map, settle_status, partial = _extract_settled_tree(
         hwnd, max_nodes=clamped_max, wait_settled=wait_settled, settle_timeout=settle_timeout
     )
+    if _state_stamp(hwnd, title) != stamp:
+        raise RuntimeError("[TARGET_CHANGED] 读取期间窗口身份已变化，请刷新 WindowState。")
     scope = (query or "").strip().casefold()
     if scope:
         elements = {i: e for i, e in elements.items() if scope in e["name"].casefold()}
         sig_map = {e["key"]: sig_map[e["key"]] for e in elements.values()}
     with _CACHE_LOCK:
         previous = _CACHE.get(hwnd)
+        if previous and (previous.stamp != stamp or previous.title != title):
+            previous = previous._replace(stamp=None, elements={}, signatures={}, rev=0)
         elements, next_index = _number_elements(elements, previous)
-        prev = previous.signatures if previous and previous.query == scope else None
+        prev = previous.signatures if previous and previous.stamp and previous.query == scope else None
         rev = previous.rev if previous else 0
         if update_cache:
             _REV_SEQ += 1
             rev = _REV_SEQ
-            _LAST_HWND = hwnd
-            _CACHE[hwnd] = _WindowSnapshot(rev, sig_map, elements, next_index, title, region, scope)
-            _CACHE.move_to_end(hwnd)
-            if len(_CACHE) > _CACHE_LIMIT:
-                _CACHE.popitem(last=False)
 
     lines: list[str] = []
     brief = activity.compact()
@@ -634,7 +696,50 @@ def capture_window_state_text(
             lines[0] += " Region=" + ",".join(map(str, region))
     else:
         lines.append(f"Elapsed={dt_ms:.0f}ms{settle_tag} Region={region}")
+    if update_cache:
+        snapshot = _WindowSnapshot(rev, sig_map, elements, next_index, title, region, scope, stamp)
+        if pending is not None:
+            pending.append(snapshot)
+        else:
+            _publish_snapshot(hwnd, snapshot)
     return "\n".join(lines), hwnd, region
+
+
+def _inline_window(target, text_out, *, session, allow_diff):
+    """Unchanged-frame detection never substitutes for a new guarded window capture."""
+    from windows_mcp.tools.batch import _encode_image_bytes
+
+    region = target.rect
+    img = window_capture.capture(target)
+    if session:
+        key = (session, target.key[0])
+        signature = (target.key, target.title, img.mode, img.size, hashlib.sha256(img.tobytes()).digest())
+        with _CACHE_LOCK:
+            previous = _IMAGE_BASELINES.get(key)
+        if (allow_diff and previous and signature == previous[0]
+                and time.monotonic() - previous[1] < 30):
+            return text_out + "\nImg=无变化，diff=false 重取"
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    encoded, out_fmt, scale_factor, out_size = _encode_image_bytes(
+        buf.getvalue(), image_format="jpeg", jpeg_quality=75, inline_max_bytes=_DEFAULT_INLINE_MAX_BYTES
+    )
+    if len(encoded) > _DEFAULT_INLINE_MAX_BYTES:
+        return f"{text_out}\nImgOmitted(编码后 {len(encoded)}B 超过硬上限 {_DEFAULT_INLINE_MAX_BYTES}B，请改用 Screenshot 指定完整窗口)"
+    meta = (
+        f"\nOrigin=({region[0]},{region[1]}) "
+        f"WindowSize={img.width}x{img.height} Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded)}B) "
+        f"Scale={scale_factor}"
+    )
+    result = [text_out + meta, Image(data=encoded, format=out_fmt)]
+    if session:
+        with _CACHE_LOCK:
+            _IMAGE_BASELINES[key] = (signature, time.monotonic())
+            _IMAGE_BASELINES.move_to_end(key)
+            if len(_IMAGE_BASELINES) > _CACHE_LIMIT:
+                _IMAGE_BASELINES.popitem(last=False)
+    return result
 
 
 def register(mcp, *, get_desktop, get_analytics):
@@ -652,7 +757,7 @@ def register(mcp, *, get_desktop, get_analytics):
     @with_analytics(get_analytics(), "WindowState-Tool", run_sync_in_thread=False)
     def window_state_tool(
         window: str | None = None,
-        diff: bool | str = True,
+        diff: bool | str | None = None,
         include_text: bool | str = True,
         include_screenshot: bool | str = False,
         wait_settled: bool | str = False,
@@ -663,7 +768,7 @@ def register(mcp, *, get_desktop, get_analytics):
         ctx: Context = None,
     ):
         global _LAST_HWND
-        use_diff = _as_bool(diff, "diff")
+        use_diff = True if diff is None else _as_bool(diff, "diff")
         want_text = _as_bool(include_text, "include_text")
         want_shot = _as_bool(include_screenshot, "include_screenshot")
         use_settle = _as_bool(wait_settled, "wait_settled")
@@ -674,23 +779,26 @@ def register(mcp, *, get_desktop, get_analytics):
             return excel_guard.preflight(excel_name)
 
         target = window_capture.bind(window) if want_shot else None
+        pending = []
         if target:
             window = f"hwnd:{target.key[0]}"
         if want_text:
-            text_out, _hwnd, region = capture_window_state_text(
+            text_out, hwnd, region = capture_window_state_text(
                 window,
                 diff=use_diff,
                 max_nodes=max_nodes,
                 wait_settled=use_settle,
                 settle_timeout=settle_timeout,
                 query=query,
+                capture_target=target,
+                pending=pending,
             )
         else:
             t0 = time.perf_counter()
             hwnd, title, _ = resolve_window_hwnd(window)
-            with _CACHE_LOCK:
-                _LAST_HWND = hwnd
-            region = get_window_capture_region(window) if want_shot else None
+            if target and (target.key[:4] != _state_stamp(hwnd, title) or target.title != title):
+                raise RuntimeError("[TARGET_CHANGED] 窗口与截图绑定不一致。")
+            region = target.rect if target else None
             dt_ms = (time.perf_counter() - t0) * 1000
             text_out = f"Window={title!r} hwnd={hwnd}\nElapsed={dt_ms:.0f}ms Region={region}"
 
@@ -700,25 +808,17 @@ def register(mcp, *, get_desktop, get_analytics):
         from windows_mcp import vision
         if vision.status()["enabled"]:
             text_out += "\n[Vision=ON]"
-        if not want_shot:
-            return text_out
-
-        # 复用 Batch 的自适应 <=8000B 内联压缩器
-        from windows_mcp.tools.batch import _encode_image_bytes
-
-        region = target.rect
-        img = window_capture.capture(target)
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        raw_png = buf.getvalue()
-        encoded, out_fmt, scale_factor, out_size = _encode_image_bytes(
-            raw_png, image_format="jpeg", jpeg_quality=75, inline_max_bytes=_DEFAULT_INLINE_MAX_BYTES
-        )
-        if len(encoded) > _DEFAULT_INLINE_MAX_BYTES:
-            return f"{text_out}\nImgOmitted(编码后 {len(encoded)}B 超过硬上限 {_DEFAULT_INLINE_MAX_BYTES}B，请改用 Screenshot 指定完整窗口)"
-        meta = (
-            f"\nOrigin=({region[0]},{region[1]}) "
-            f"WindowSize={img.width}x{img.height} Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded)}B) "
-            f"Scale={scale_factor}"
-        )
-        return [text_out + meta, Image(data=encoded, format=out_fmt)]
+        result = text_out
+        if want_shot:
+            try:
+                session = ctx.session_id if ctx is not None else None
+            except (RuntimeError, AttributeError):
+                session = None
+            result = _inline_window(target, text_out, session=session, allow_diff=diff is not None and use_diff)
+        # Do not advance the delivered revision when window capture fails.
+        if pending:
+            _publish_snapshot(hwnd, pending[0])
+        else:
+            with _CACHE_LOCK:
+                _LAST_HWND = hwnd
+        return result

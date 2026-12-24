@@ -7,6 +7,7 @@ import time
 import win32gui as gui
 
 from windows_mcp import uia
+from windows_mcp.desktop import excel_guard
 from windows_mcp.desktop import focus_recovery as focus
 from windows_mcp.desktop.window_capture import request_excel_redraw
 from windows_mcp.desktop.text_finder import EscapeAbortedError, escape_guard
@@ -47,7 +48,22 @@ def matches(cell, expected, prior=None, *, strict=False, counters=None):
     return pattern is not None and pattern.Value == expected
 
 
-def read_grid(control, text, *, strict=False, counters=None, results=None):
+def check_selection(grid, row, col, height, width):
+    """Excel retains the previous rectangular selection after Ctrl+V.
+
+    A smaller paste could tile across it or open a confirmation dialog.
+    Inspect the first cells *outside* the intended block, without moving
+    the selection. Excel's UIA GridItem row and column are one based.
+    """
+    for r, c in ((row + height, col), (row, col + width), (row - 1, col), (row, col - 1)):
+        if 1 <= r <= 1048576 and 1 <= c <= 16384:
+            escape_guard.check()
+            item = grid.GetItem(r, c).GetPattern(uia.PatternId.SelectionItemPattern)
+            if item and item.IsSelected:
+                reject("选区大于写入区域，请先定位单个起点，未写入")
+
+
+def read_grid(control, text, *, strict=False, counters=None, results=None, check_bounds=False):
     item = control.GetPattern(uia.PatternId.GridItemPattern)
     grid = item.ContainingGrid.GetPattern(uia.PatternId.GridPattern)
     row, col = item.Row, item.Column
@@ -63,6 +79,8 @@ def read_grid(control, text, *, strict=False, counters=None, results=None):
         reject("预期结果数量与粘贴区域不一致")
     if grid.GetItem(row, col).AutomationId != control.AutomationId:
         reject("无法确认网格起点")
+    if check_bounds:
+        check_selection(grid, row, col, len(rows), max(line.count("\t") for line in rows) + 1)
 
     prior = {}
     for r, c, value in cells:
@@ -148,6 +166,7 @@ class Receipt:
     grid_address: tuple | None = None
     prior_value: str | None = None
     formulas: dict | None = None
+    linked_grid: bool = False
 
     @classmethod
     def prepare(cls, owner, text, clear, required, expected=None, *, step=None):
@@ -163,7 +182,9 @@ class Receipt:
                 escape_guard.check()
                 receipt.guard()
                 try:
-                    key = address(uia.GetFocusedControl())
+                    key = address(excel_guard.grid_focus(
+                        hwnd, uia.GetFocusedControl(), step.get("expected_cell"), step.get("expected_sheet")
+                    ))
                 except (OSError, AttributeError, ctypes.COMError):
                     key = None
                 if key and key[0] == receipt.stamp[1] and (
@@ -176,6 +197,8 @@ class Receipt:
                 time.sleep(.025)
         try:
             control = uia.GetFocusedControl()
+            if excel and step.get("expected_cell"):
+                control = excel_guard.grid_focus(hwnd, control, step["expected_cell"], step.get("expected_sheet"))
             # Explorer creates its rename Edit asynchronously. Only wait
             # before touching the clipboard and never follow a different window.
             if not excel and required and gui.GetClassName(hwnd) in {"CabinetWClass", "#32770"}:
@@ -203,6 +226,7 @@ class Receipt:
                         reject("起始单元格原值不符，未写入")
                     receipt.formulas = {}
                     receipt.reader = read_grid(control, text, counters=receipt.formulas,
+                                               check_bounds=excel and bool(step.get("expected_cell")),
                                                strict=step.get("strict_formulas", False),
                                                results=step.get("expected_results"))
                 elif control.ControlTypeName == "EditControl":
@@ -218,20 +242,41 @@ class Receipt:
             reject("当前焦点没有可靠读回能力，未粘贴")
         return receipt
 
-    def guard(self, *, check_element=False, before_write=False):
+    def guard(self, *, check_element=False, before_write=False, read_deadline=None):
         self.owner.checkpoint_current()
-        if (
-            self.owner.shared_input_at != self.input_at
-            or gui.GetForegroundWindow() != self.hwnd
-            or focus.window_stamp(self.hwnd) != self.stamp
-        ):
-            reject("用户输入或窗口变化")
+        fg = gui.GetForegroundWindow()
+        if self.grid_address and read_deadline is not None and fg != self.hwnd:
+            # A temporary Excel progress window can briefly own the foreground.
+            # Only observe. Never activate it, press a key, or dismiss a dialog.
+            end = min(read_deadline, time.monotonic() + .32)
+            while time.monotonic() < end:
+                try:
+                    if fg and focus.window_pid(fg) != self.stamp[1]:
+                        break
+                except OSError:
+                    # An already-destroyed progress window has no PID.
+                    if gui.IsWindow(fg):
+                        break
+                if self.owner.shared_input_at != self.input_at or focus.window_stamp(self.hwnd) != self.stamp:
+                    break
+                escape_guard.check()
+                self.owner.checkpoint_current()
+                time.sleep(.012)
+                fg = gui.GetForegroundWindow()
+                if fg == self.hwnd:
+                    activity.count("paste_foreground_recoveries")
+                    break
+        if self.owner.shared_input_at != self.input_at:
+            reject("检测到用户输入")
+        if fg != self.hwnd or focus.window_stamp(self.hwnd) != self.stamp:
+            reject("窗口变化或弹窗占用前台")
         if check_element and self.element is not None:
             try:
                 current = uia.GetFocusedControl()
                 if self.grid_address:
                     # Excel rebuilds UIA providers during repaint. A replacement
                     # must still be the same live sheet, cell, window and value.
+                    current = excel_guard.grid_focus(self.hwnd, current, self.grid_address[2], self.grid_address[1])
                     same = self.grid_address == address(current)
                     if same and before_write:
                         same = current.GetPattern(uia.PatternId.ValuePattern).Value == self.prior_value
@@ -245,12 +290,25 @@ class Receipt:
 
     def _live_anchor(self):
         current = uia.GetFocusedControl()
+        if getattr(current, "ControlTypeName", "") == "ImageControl":
+            current = excel_guard.grid_focus(self.hwnd, current, self.grid_address[2], self.grid_address[1])
+            if getattr(current, "ClassName", "") == "XLSpreadsheetCell":
+                self.linked_grid = True
         key = address(current)
         if key is not None and key != self.grid_address:
             reject("粘贴后工作表或起点变化，写入可能已完成")
         return current if key else None
 
     def verify(self, sleep, timeout):
+        try:
+            return self._verify(sleep, timeout)
+        except focus.StopFocus as exc:
+            if "[PASTE_UNCONFIRMED]" in str(exc):
+                activity.count("paste_after_dispatch_unconfirmed")
+                raise focus.StopFocus(f"{exc} [DISPATCHED_ONCE] 只读复核，勿重放。") from exc
+            raise
+
+    def _verify(self, sleep, timeout):
         if not self.reader:
             sleep(0.12)
             self.guard()
@@ -267,7 +325,7 @@ class Receipt:
                 reject("用户正在操作")
 
         while True:
-            self.guard()
+            self.guard(read_deadline=deadline)
             try:
                 if self.grid_address:
                     # A stale COM object may throw, report the old value, or
@@ -279,22 +337,25 @@ class Receipt:
             except OSError, AttributeError, ValueError, ctypes.COMError:
                 ok = False
             if ok:
-                self.guard()
+                self.guard(read_deadline=deadline)
                 for mode, count in (self.formulas or {}).items():
                     if count:
                         activity.count("formula_" + mode, count)
                         label += f",formula_{mode}:{count}"
                 activity.count("paste_verified")
+                if self.linked_grid:
+                    activity.count("paste_linked_grid")
+                    label += ",linked"
                 if refreshed:
                     activity.count("paste_readback_recoveries")
                 return "verified=" + label
             now = time.monotonic()
             if now >= deadline:
-                activity.count("paste_after_dispatch_unconfirmed")
                 reject("已派发一次，目标内容与预期不符或无法读回")
             if self.grid_address and not refreshed and now - started >= .12:
                 self.guard()
                 request_excel_redraw(self.stamp)
                 refreshed = True
             activity.count("paste_readback_rechecks")
-            sleep(min(.035, deadline - now))
+            age = now - started
+            sleep(min(.012 if age < .06 else .035 if age < .22 else .08, deadline - now))

@@ -81,12 +81,63 @@ def on_ribbon_tab(session, hwnd):
                 and not ctrl.IsOffscreen and ctrl.IsEnabled)
 
 
+def grid_focus(hwnd, ctrl, cell_id="A1", sheet_name=None):
+    """Excel can return a linked chart from GetFocusedControl even while a
+    cell remains selected. Resolve only a live, selected sibling, in the
+    exact foreground native grid. A real chart selection deselects the cell.
+    No key injection, cached providers, or system pointer operations.
+    """
+    if (not ctrl or getattr(ctrl, "ControlTypeName", "") != "ImageControl"
+            or not isinstance(cell_id, str)):
+        return ctrl
+    match = re.fullmatch(r"([A-Z]{1,3})([1-9]\d{0,6})", cell_id)
+    if not match:
+        return ctrl
+    row, col = int(match[2]), 0
+    for char in match[1]:
+        col = col * 26 + ord(char) - 64
+    if row > 1048576 or col > 16384:
+        return ctrl
+    try:
+        native = focused_child(hwnd)
+        if (not native or gui.GetClassName(native) != "EXCEL7" or
+                gui.GetForegroundWindow() != hwnd or ctrl.IsOffscreen or not ctrl.IsEnabled):
+            return ctrl
+        sheet = ctrl.GetParentControl()
+        book = sheet.GetParentControl()
+        pid = focus.window_pid(hwnd)
+        if (book.ClassName != "ExcelGrid" or book.GetParentControl().NativeWindowHandle != native
+                or ctrl.ProcessId != pid or sheet.ProcessId != pid or not sheet.AutomationId
+                or (sheet_name and sheet.AutomationId != sheet_name)
+                or not sheet.GetPattern(uia.PatternId.SelectionItemPattern).IsSelected):
+            return ctrl
+        item = sheet.GetFirstChildControl()
+        for _ in range(32):
+            if not item:
+                return ctrl
+            if item.ClassName == "XLSpreadsheetGrid":
+                cell = item.GetPattern(uia.PatternId.GridPattern).GetItem(row, col)
+                if (cell.ClassName == "XLSpreadsheetCell" and cell.AutomationId == cell_id
+                        and cell.ProcessId == pid and cell.IsEnabled and not cell.IsOffscreen
+                        and cell.GetPattern(uia.PatternId.SelectionItemPattern).IsSelected
+                        and cell.GetParentControl().GetParentControl().AutomationId == sheet.AutomationId
+                        and focused_child(hwnd) == native and gui.GetForegroundWindow() == hwnd
+                        and uia.ControlsAreSame(ctrl, uia.GetFocusedControl())):
+                    return cell
+                return ctrl
+            item = item.GetNextSiblingControl()
+    except (AttributeError, OSError, gui.error, ctypes.COMError, ValueError):
+        pass
+    return ctrl
+
+
 def require_grid_for_goto(session, hwnd):
     """Protect against Ctrl+G during chart editing or after a ribbon transition."""
     check_target(session, hwnd)
     ctrl = uia.GetFocusedControl()
     if not ctrl or ctrl.ProcessId != session.target[0][1]:
         raise focus.StopFocus("[CONTEXT_LOST] 无法确认 Excel 焦点，未打开定位。")
+    ctrl = grid_focus(hwnd, ctrl)
     if ctrl.ControlTypeName == "ImageControl" or (
         ctrl.ControlTypeName == "EditControl" and ctrl.Name in {"图表标题", "Chart Title"}
     ):

@@ -160,25 +160,24 @@ def text_for(tag: str) -> Text | None:
 # Some clients put even unloaded tools' descriptions in every model request.
 # Keep the full parameter schemas and put the common safeguards in instructions.
 _VIRTUAL_ZH = {
-    "ControlStatus": "查控制权、计时、视觉及 desktop_queue 排位。start_task=true 开始独立计数。disabled 仅表示未启用人机协调。release=true 归还控制权。",
-    "DisplayInventory": "列显示器编号、边界、工作区、DPI 和缩放。",
-    "Snapshot": "全局控件树及编号，浏览器用 use_dom，需截图才开 use_vision。截图必须指定 window，不接受 region/display。",
-    "Screenshot": "仅截指定完整软件窗口，window=标题或 hwnd:编号。禁止局部、桌面、提示层。save_path 不覆盖。仅在获得外发授权后用 hwnd、vision_title 精确标题及 vision_query，将整窗及问题发送给已配置的模型，仅返回观察文字，操作前需复核。",
-    "WindowState": "读窗口控件增量。已知名称用 query 子串筛选，按 #编号 和 rev 操作。diff=false 刷新，include_screenshot 附图。保存或双击前单独传 excel_name=文件名.xlsx 查同名窗口，冲突时用 Excel /x 独立实例。",
-    "Click": "按 loc=[x,y] 或 Snapshot 的 label 左键单击。列表项 clicks=2 调用默认打开。",
-    "Type": "按 loc 或 label 填值。覆盖用 clear=true，插入指定 caret_position=start/end。禁止同时提交，核实后再回车。",
-    "Move": "按 loc 或 label 标记虚拟指针，不移动系统鼠标。",
-    "Scroll": "在 loc、label 或上次 Move 处滚动。横向用 horizontal 和 left/right。",
-    "Shortcut": "向前台发送按键组合，如 ctrl+s。先核实焦点。",
-    "Wait": "等待指定秒数，可用小数。",
-    "WaitFor": "本机等条件 text_exists、active_window、element_exists、element_enabled 或 focused_element，按需传 text、window_name。",
+    "ControlStatus": "查协作、desktop_queue、计时及视觉。start_task=true 新计数，details=true 详报，release=true 归还。",
+    "DisplayInventory": "列显示器范围、工作区、DPI 和缩放。",
+    "Snapshot": "全局控件树，浏览器用 use_dom。use_vision 需 window。",
+    "Screenshot": "仅截指定完整软件窗口，不含提示层。save_path 不覆盖。获外发授权后方可传 hwnd、精确 vision_title 和 vision_query 发送整窗，仅返回观察文字，须复核。",
+    "WindowState": "读窗口增量，query 筛选，按 #编号 和 rev 操作。include_screenshot 附图，显式 diff=true 省同图，false 强制全量。保存或双击前单传 excel_name=文件名.xlsx 查重名。",
+    "Click": "loc=[x,y] 或 Snapshot 的 label。列表项 clicks=2 默认打开。",
+    "Type": "loc 或 label 填值，覆盖用 clear=true，插入用 caret_position=start/end。核实后另行回车。",
+    "Move": "按 loc 或 label 标记虚拟指针。",
+    "Scroll": "在 loc、label 或上次 Move 处滚动，横向用 horizontal 和 left/right。",
+    "Shortcut": "核实前台焦点再发按键，如 ctrl+s。",
+    "Wait": "等待秒数，可用小数。",
+    "WaitFor": "等 text_exists、active_window、element_exists、element_enabled 或 focused_element，传 text 或 window_name。",
     "Batch": (
-        '绑定唯一 window，整批排队。同进程弹窗、改名后紧接 {"op":"await_window","name":"完整新标题"}，关闭弹窗后用 {"op":"await_parent"}。跨进程用 switch(name)。显式 expect_window 保持不变。'
-        "优先 click_idx(index,rev)。return_state=true 取增量，state_query 筛选控件并返回编号。图表截图用 wait_settled=true，Excel 验收用 expected_sheet=工作表名（先聚焦网格）。paste(loc=null,text) 回读表格，默认要求读回，expected_cell/expected_sheet 限定起点，expected_before 核原值，expected_results 按行列核结果，strict_formulas 要求公式原文。菜单快捷键从 alt 起整组发送，await_focus(class_name/automation_id/name) 等待焦点，CONTEXT_LOST 后重新观察。"
-        "改工作表名用 rename_sheet(expected_sheet=旧名,name=新名)。同名时用运行窗口显式 Excel /x 打开，末步 await_excel(name=文件名.xlsx) 只认新进程。确认图表设计后操作，exit_chart(name=图表对象名,expected_sheet=表名) 返回网格，勿重复插图。"
-        "支持 shortcut、click、click_text、wait_text、move、scroll、switch、ensure_window、invoke_text、expand_text、"
-        "set_value、read、expect、if_text、while_not_text、yield。recipe_action=list/get/delete，save_recipe 会覆盖。"
-        "管理员操作须明确授权。遇 ESC_ABORT 立即停止，不重试。"
+        "绑定唯一 window。steps 用操作对象或嵌套 shortcut 组。click_idx(index,rev)，跨窗 switch(name)，同进程弹窗或改名接 await_window(name=完整标题)，关闭接 await_parent。"
+        "return_state 取增量，state_query 筛选，details 详报。paste(text) 默认回读，expected_sheet/expected_cell 限起点，expected_before 核原值，expected_results 按行核结果，strict_formulas 核原文。"
+        "菜单从 alt 整组发送，await_focus 等焦点。rename_item(rename_from,text) 须已进入资源管理器编辑框。rename_sheet(expected_sheet,name) 改表名。"
+        "同名用 Excel /x 后接 await_excel(name=文件名.xlsx)。exit_chart(name=图表对象名,expected_sheet) 返回网格，勿重复插图。截图用 wait_settled 和 expected_sheet。"
+        "CONTEXT_LOST 后重新观察。save_recipe 会覆盖，管理员操作须授权。"
     ),
 }
 
@@ -197,11 +196,10 @@ async def apply(mcp, text: Text) -> None:
     mcp.instructions = text.instructions
     if brief and virtual:
         mcp.instructions = (
-            "先用 WindowState，窗口变化刷新编号。连续动作用 Batch，steps 支持操作对象或嵌套快捷键组如 [[\"ctrl+home\",\"right\"]]，等待用 WaitFor。"
-            "所有截图须指定 window，仅完整软件窗口，禁用 region/display，按 Origin 和 Scale 换算。破坏性操作先确认。"
-            "ESC_ABORT 或用户接管立即停手勿重试。启用协调时结束或等用户前 ControlStatus(release=true)。"
-            "同名窗口用 hwnd:编号。虚拟指针仅前台可见，列表项 clicks=2 调用默认打开，禁悬停、拖拽、右键。键盘和焦点共享。"
-            "Batch 失焦每3秒检查，最多15秒，超时勿重放。中间批 return_to_client=false，末批默认返回。"
+            '先 WindowState，变化刷新编号，同名用 hwnd:编号。连续用 Batch，如 steps=[["ctrl+home","right"]]，等待用 WaitFor。'
+            "仅截 window 完整软件窗口，禁 region/display，按 Origin、Scale 换算。虚拟指针仅前台，禁悬停、拖拽、右键，键盘焦点共享。"
+            "破坏性操作先确认。ESC_ABORT 或用户接管立即停手勿重试，结束或等用户前 ControlStatus(release=true)。"
+            "默认静默3秒恢复，每轮上限15秒，超时勿重放。中间批 return_to_client=false，末批默认返回。"
         )
     elif brief:
         mcp.instructions = (

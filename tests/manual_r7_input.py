@@ -28,6 +28,10 @@ def main():
 
     try:
         with (
+            # Match the actual cooperative hook path. A separate desktop test
+            # can dispatch a synthetic Escape and change the global async bit.
+            patch.object(control, "physical_escape_serial", side_effect=lambda: owner.esc_serial),
+            patch.object(control, "get_controller", return_value=owner),
             patch.object(control._user32, "CallNextHookEx", return_value=0),
             patch.object(batch, "get_controller", return_value=owner),
         ):

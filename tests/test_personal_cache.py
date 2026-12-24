@@ -8,6 +8,7 @@ def test_cache_retains_recent_deliveries_and_rejects_stale_indices(monkeypatch):
     monkeypatch.setattr(state, "_LAST_HWND", None)
     monkeypatch.setattr(state, "_REV_SEQ", 0)
     monkeypatch.setattr(state, "resolve_window_hwnd", lambda w: (int(w), w, None))
+    monkeypatch.setattr(state, "_state_stamp", lambda hwnd, title: (hwnd, 101, 200, 8192))
     monkeypatch.setattr(state, "get_window_capture_region", lambda w: None)
     monkeypatch.setattr(state, "input_warning", lambda hwnd: "")
     monkeypatch.setattr(

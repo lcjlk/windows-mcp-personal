@@ -172,14 +172,16 @@ def locate_cached(target, dx=0, dy=0):
     raise Unavailable("目标已变化或被遮挡，未点击，请刷新 WindowState")
 
 
-def confirmed(point):
-    activity.pointer(*point, clicked=True)
+def confirmed(point, clicks=1):
+    # Number of visual pulses, not additional input. Keep single-click events
+    # compatible with the original True/False overlay protocol.
+    activity.pointer(*point, clicked=2 if clicks == 2 else True)
 
 
 def click(point, button, clicks, *, target=None):
     action = _click(point, button, clicks, target=target)
     activity.count("virtual_double_clicks" if clicks == 2 else "virtual_clicks")
-    confirmed(point)
+    confirmed(point, clicks)
     return action
 
 

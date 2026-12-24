@@ -31,6 +31,11 @@ from windows_mcp.desktop.control_win32 import (
 # The hand leaving the mouse right after clicking Allow must not take the desktop back.
 _CONSENT_GRACE_SECONDS = 1.0
 
+# Win32's last-input tick includes SendInput. Mark just this process's shortcuts
+# to distinguish their key-up from physical activity during an explicit switch.
+# dwExtraInfo is an opaque ULONG_PTR, not a memory address.
+SHORTCUT_MARK = int.from_bytes(os.urandom(4), "little") or 1
+
 
 def describe_failure(exc: BaseException) -> str:
     """Return ``Type: message`` for the innermost cause of *exc*."""
@@ -87,6 +92,8 @@ class ControlCoordinator:
         self._last_physical_event = 0.0  # Written before hook events enter the queue.
         self.shared_input_at = 0.0
         self.shared_input_kind = ""
+        self._shortcut_ack: tuple[int, int, float] | None = None
+        self._last_other_input = 0.0
         self.esc_serial = 0
         self._last_point: tuple[int, int] | None = None  # Cursor baseline for activity.
         self._last_move = 0.0
@@ -686,10 +693,44 @@ class ControlCoordinator:
             self._fail_open()
 
     def _physical_mouse(self, code, wparam, lparam):
+        if code >= 0:
+            # Motion never takes ownership or prolongs same-window input waits.
+            # It still rules out a fast foreground switch.
+            self._shortcut_ack = None
+            self._last_other_input = time.monotonic()
         return control_hooks.physical_mouse(self, code, wparam, lparam)
 
     def _physical_key(self, code, wparam, lparam):
+        if code >= 0:
+            self._shortcut_ack = None
+            try:
+                data = ctypes.cast(lparam, ctypes.POINTER(_KeyHookData)).contents
+                if data.flags & 0x10 and data.dwExtraInfo == SHORTCUT_MARK:
+                    if data.flags & 0x80 and self._state == "ai":
+                        self._shortcut_ack = (int(data.time), self._generation, time.monotonic())
+                else:
+                    self._last_other_input = time.monotonic()
+            except (OSError, TypeError, ValueError, ctypes.ArgumentError):
+                self._last_other_input = time.monotonic()
         return control_hooks.physical_key(self, code, wparam, lparam)
+
+    def last_input_was_shortcut(self, tick: int, quiet: float) -> bool:
+        """Only an explicit, guarded switch may discount our own last key-up."""
+        ack = self._shortcut_ack
+        if not ack or ack[:2] != (tick & 0xffffffff, self._generation):
+            return False
+        now = time.monotonic()
+        return bool(
+            self.enabled and self._state == "ai" and self._active_calls and self._suppress
+            and self._key_hook and self._mouse_hook and not self._rotating
+            and not self._stop.is_set() and not self._emergency and not self._visual_paused
+            and not self._fast_takeover and not self._fast_pending
+            and not self._pressed and not self._mouse_down and not self.input_ledger.pending()
+            and os.getenv("WINDOWS_MCP_COOPERATIVE") == "1"
+            and 0 <= now - ack[2] < quiet
+            and now - max(self._last_other_input, self._last_physical_event, self.shared_input_at) >= quiet
+            and self._shortcut_ack is ack
+        )
 
     def _raw_input(self, lparam) -> None:
         control_hooks.raw_input(self, lparam)

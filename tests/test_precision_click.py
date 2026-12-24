@@ -21,6 +21,7 @@ def local(monkeypatch):
     monkeypatch.setattr(state, "_LAST_HWND", None)
     monkeypatch.setattr(state, "_REV_SEQ", 0)
     monkeypatch.setattr(state, "resolve_window_hwnd", lambda w: (42, "Example", None))
+    monkeypatch.setattr(state, "_state_stamp", lambda hwnd, title: (hwnd, 101, 200, 8192))
     monkeypatch.setattr(state, "get_window_capture_region", lambda w: [0, 0, 400, 200])
     monkeypatch.setattr(state, "input_warning", lambda hwnd: "")
 

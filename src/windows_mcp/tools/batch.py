@@ -30,6 +30,7 @@ import io
 import json
 import logging
 import math
+import re
 import time
 from typing import Any
 
@@ -99,6 +100,14 @@ def _charge_op(ctx_cfg: dict[str, Any], count: int = 1) -> None:
         raise RuntimeError(f"超出单批次总动作预算上限 ({limit} 次)，已自动停止。")
 
 
+def _check_binding(value):
+    parts = _parse_expect_windows(value)
+    if any(s.lower().startswith("hwnd:") for s in parts):
+        if (len(parts) != 1 or not re.fullmatch(r"hwnd:[0-9]{1,10}", parts[0], re.I)
+                or not 0 < int(parts[0][5:]) <= 0xffffffff):
+            raise ValueError("窗口句柄须为单个有效十进制 hwnd:编号。")
+
+
 def _parse_steps(
     value: list[dict[str, Any]] | str,
     *,
@@ -138,6 +147,12 @@ def _parse_steps(
             raise ValueError(f"第 {idx + 1} 步格式无效：缺少字符串 'op'（或 'action'）。")
         item = dict(step)
         item["op"] = op_raw.strip().lower()
+        _check_binding(item.get("window"))
+        if item["op"] in {"ensure_window", "switch", "await_window"}:
+            _check_binding(item.get("name"))
+        if item["op"] == "rename_item":
+            from windows_mcp.desktop import explorer_rename
+            explorer_rename.validate(item)
         if item["op"] == "await_excel":
             if depth or idx != len(parsed) - 1 or not idx:
                 raise ValueError("await_excel 只能作为显式打开操作后的批次末步。")
@@ -419,7 +434,7 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     receipt = paste_verify.Receipt.prepare(owner, text, clear_all, required, expected, step=step)
     excel_guard.guard_save_as(receipt.hwnd, text)
     if step.get("expected_sheet"):
-        _sheet_context(receipt.hwnd, step["expected_sheet"])
+        _sheet_context(receipt.hwnd, step["expected_sheet"], cell_id=step.get("expected_cell") or "A1")
     if step.get("expected_cell"):
         control = receipt.element
         if (control is None or control.ClassName != "XLSpreadsheetCell"
@@ -450,7 +465,9 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     finally:
         _restore_clipboard(seq, text, prior)
     owner.record_step_current()
-    _sleep_interruptible(wait_after)
+    # A verified readback is a stronger barrier than a blind delay.
+    if "wait_after" in step or press_enter or not receipt.grid_address:
+        _sleep_interruptible(wait_after)
     return f"paste({result},len={len(text)})"
 
 
@@ -625,7 +642,7 @@ def _follow_closed_dialog(cfg):
     cfg["returned_owner"] = session.target[0][0]
 
 
-def _sheet_context(hwnd, expected, *, settle=0):
+def _sheet_context(hwnd, expected, *, settle=0, cell_id="A1"):
     deadline = time.monotonic() + settle
     owner = get_controller()
     stamp = owner.shared_input_at
@@ -633,7 +650,7 @@ def _sheet_context(hwnd, expected, *, settle=0):
         if owner.shared_input_at != stamp:
             raise focus.StopFocus("[FOCUS_CHANGED] 核对工作表期间出现用户输入。")
         try:
-            return _assert_sheet(hwnd, expected)
+            return _assert_sheet(hwnd, expected, cell_id)
         except focus.StopFocus:
             if time.monotonic() >= deadline or focus.gui.GetForegroundWindow() != hwnd:
                 raise
@@ -641,7 +658,7 @@ def _sheet_context(hwnd, expected, *, settle=0):
             _sleep_interruptible(.035)
 
 
-def _assert_sheet(hwnd, expected):
+def _assert_sheet(hwnd, expected, cell_id="A1"):
     """A title alone cannot distinguish a sheet from Backstage or another tab."""
     if not expected:
         return
@@ -649,7 +666,7 @@ def _assert_sheet(hwnd, expected):
         desk = focus.gui.FindWindowEx(hwnd, 0, "XLDESK", None)
         if (desk and focus.gui.IsWindowVisible(desk)
                 and focus.gui.GetForegroundWindow() == hwnd and not input_warning(hwnd)):
-            cell = uia.GetFocusedControl()
+            cell = excel_guard.grid_focus(hwnd, uia.GetFocusedControl(), cell_id, expected)
             if (cell and cell.ProcessId == focus.window_pid(hwnd)
                     and cell.ClassName == "XLSpreadsheetCell" and not cell.IsOffscreen):
                 sheet = cell.GetParentControl().GetParentControl()
@@ -916,6 +933,8 @@ def _run_step(
     wait_after = _parse_wait(step.get("wait_after"), _DEFAULT_WAIT_AFTER)
     escape_guard.check()
     _charge_op(cfg, 1)
+    if op != "wait":
+        cfg.pop("verified_cell", None)
 
     if op not in ("wait", "shortcut"):
         cfg.pop("excel_ribbon", None)
@@ -938,7 +957,7 @@ def _run_step(
         return _await_window(cfg, step)
 
     if op in {"click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
-              "paste", "type", "shortcut", "scroll", "drag", "move"}:
+              "paste", "rename_item", "type", "shortcut", "scroll", "drag", "move"}:
         if vp.enabled():
             vp.check_buttons()
         fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
@@ -1030,6 +1049,8 @@ def _run_step(
                 raise focus.StopFocus("[FOCUS_CHANGED] 焦点等待中窗口或用户输入变化。")
             try:
                 ctrl = uia.GetFocusedControl()
+                if step.get("class_name") == "XLSpreadsheetCell":
+                    ctrl = excel_guard.grid_focus(target[0], ctrl, step.get("automation_id", "A1"))
                 matched = (ctrl and ctrl.ProcessId == target[1] and ctrl.IsEnabled and not ctrl.IsOffscreen
                            and all(getattr(ctrl, attr) == step[k] for k, attr in fields.items() if step.get(k)))
             except (OSError, AttributeError, ctypes.COMError):
@@ -1515,13 +1536,22 @@ def _run_step(
             raise RuntimeError(f"等待文字 {query!r} 超时 ({timeout:.1f}s)")
         return f"wait_text({query!r}@{hit['x']},{hit['y']},{hit['source']})"
 
-    if op == "paste":
+    if op in ("paste", "rename_item"):
         if cfg.get("focus") and owner.shared_input_at != cfg["focus"].last_input:
             raise focus.StopFocus("[FOCUS_CHANGED] 粘贴前检测到用户输入，未写入。")
         if cfg.get("lost_context") and step.get("loc") is None and not (
                 step.get("expected_sheet") and step.get("expected_cell")):
             raise focus.StopFocus("[CONTEXT_LOST] 焦点恢复后请先确认粘贴起点。")
-        return _paste_text(desktop, owner, step, wait_after, expected=dest)
+        if op == "rename_item":
+            from windows_mcp.desktop import explorer_rename
+            if not cfg.get("focus") or not bound or cfg.get("lost_context") or cfg.get("menu"):
+                raise focus.StopFocus("[CONTEXT_LOST] 重命名需要连续绑定的资源管理器窗口。")
+            return explorer_rename.rename_item(desktop, owner, step, expected=dest, wait_after=wait_after)
+        result = _paste_text(desktop, owner, step, wait_after, expected=dest)
+        if (step.get("expected_sheet") and step.get("expected_cell") and not step.get("press_enter")
+                and result.startswith("paste(verified=grid:")):
+            cfg["verified_cell"] = (dest, step["expected_sheet"], step["expected_cell"])
+        return result
 
     if op == "drag":
         return _fast_drag(desktop, owner, step, wait_after)
@@ -1644,7 +1674,10 @@ def _run_step(
             while (remaining := end - time.monotonic()) > 0:
                 _sleep_interruptible(min(.04, remaining))
                 if owner.shared_input_at != session.last_input:
-                    session.wait_shared("wait")
+                    if session.target and not cfg.get("menu"):
+                        session.before(session.target[0][0], "wait")
+                    else:
+                        session.wait_shared("wait")
                     cfg["lost_context"] = True
                     cfg.pop("key_chain", None)
                     session.last_input = owner.shared_input_at
@@ -1788,9 +1821,30 @@ def _encode_image_bytes(
 def _brief_details(steps, summaries):
     # Only omit acknowledgments that repeat caller-supplied inputs.
     simple = {"click", "move", "drag", "type", "paste", "scroll", "wait", "shortcut", "click_idx"}
-    return [line for step, line in zip(steps, summaries, strict=True)
-            if step["op"] not in simple or "skipped" in line or "warning" in line.lower()
-            or "verified=" in line or "已重定位" in line or ". FAILED(" in line or ". YIELD:" in line]
+    lines = []
+    receipts = []
+    for step, line in zip(steps, summaries, strict=True):
+        if step["op"] == "paste" and (m := re.fullmatch(
+                r"(\d+)\. paste\(verified=(grid:\d+(?:,formula_(?:presence|exact):\d+)*(?:,linked)?),len=\d+\)", line)):
+            receipts.append((len(lines), m[1], "verified=" + m[2]))
+        elif step["op"] == "switch" and (m := re.fullmatch(r"(\d+)\. (switch\(hwnd:\d+\))", line)):
+            receipts.append((len(lines), m[1], m[2]))
+        elif (step["op"] in simple and not any(flag in line.lower() for flag in
+                ("skipped", "warning", "verified=", "已重定位", ". failed(", ". yield:", "[", "unverified"))):
+            continue
+        lines.append(line)
+    if len(receipts) > 3:
+        groups = {}
+        for pos, number, quality in receipts:
+            groups.setdefault(quality, []).append((pos, number))
+        for quality, group in groups.items():
+            if len(group) < 2:
+                continue
+            indices = ",".join(n for _, n in group)
+            lines[group[0][0]] = f"#{indices} {quality} ×{len(group)}"
+            for pos, _ in group[1:]:
+                lines[pos] = ""
+    return [line for line in lines if line]
 
 
 def register(mcp, *, get_desktop, get_analytics):
@@ -1831,6 +1885,7 @@ def register(mcp, *, get_desktop, get_analytics):
         recipe_description: str | None = None,
         recipe_action: str | None = None,
         return_to_client: bool | str = True,
+        details: bool = False,
         ctx: Context = None,
     ):
         # 轻量配方管理模式（list / get / delete）
@@ -1889,6 +1944,8 @@ def register(mcp, *, get_desktop, get_analytics):
         parsed_region = _as_region(region) if region is not None else None
         parsed_display = _as_int_list(display, "display") if display is not None else None
         win_bind = window.strip() if isinstance(window, str) and window.strip() else None
+        _check_binding(win_bind)
+        _check_binding(expect_window)
         if expected_sheet is not None and (not expected_sheet.strip() or not (want_shot or save_path)):
             raise ValueError("expected_sheet 需要工作表名称和截图请求。")
         if want_shot or save_path:
@@ -2088,7 +2145,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 state_block = f"\n[State 抓取失败: {exc}]"
             t_state = time.perf_counter() - state_t0
 
-        brief = activity.compact()
+        brief = activity.compact() and not details
 
         def _make_header(t_shot: float = 0.0) -> str:
             if brief:
@@ -2137,7 +2194,9 @@ def register(mcp, *, get_desktop, get_analytics):
             if expected_sheet:
                 sheet_hwnd = resolve_window_hwnd(win_bind)[0]
                 shot_input = owner.shared_input_at
-                _sheet_context(sheet_hwnd, expected_sheet, settle=.65)
+                verified_cell = ctx_cfg.get("verified_cell", ())
+                shot_cell = (verified_cell[2] if verified_cell[:2] == (sheet_hwnd, expected_sheet) else "A1")
+                _sheet_context(sheet_hwnd, expected_sheet, settle=.65, cell_id=shot_cell)
             capture_result = capture_desktop_state(
                 desktop,
                 use_vision=True,
@@ -2157,7 +2216,7 @@ def register(mcp, *, get_desktop, get_analytics):
             if expected_sheet:
                 if owner.shared_input_at != shot_input:
                     raise focus.StopFocus("[FOCUS_CHANGED] 截图期间用户输入发生变化，未输出。")
-                _sheet_context(sheet_hwnd, expected_sheet)
+                _sheet_context(sheet_hwnd, expected_sheet, cell_id=shot_cell)
             raw_png = capture_result["screenshot_bytes"]
             if save_path:
                 saved_path = save_screenshot(capture_result.get("native_png") or raw_png, save_path)
