@@ -7,7 +7,7 @@
   轻量流程控制：if_text / while_not_text（有界嵌套深度 2，循环上限 20，全程受 Esc 急停保护）
 - 传入 `window`（如 `"设置"` 或 `"微信|Weixin"`）时：
   若未显式传 `expect_window` 则默认用 `window` 防误点；
-  若 `screenshot_after=True` 且未传 `region`，自动锁定目标窗口及同进程可见弹窗/菜单矩形；
+  后置截图只绘制已绑定的完整软件窗口；
   单步文字定位也优先在该窗口 UIA 子树和矩形内查找，更快更稳。
 - `click_text` 与 `wait_text` 采用“UIA 控件名优先 + Windows 自带离线中文 OCR 兜底”，
   抗窗口移动/缩放/弹窗改标题，大幅砍掉“截图→肉眼猜坐标→再点”的 LLM 往返。
@@ -29,6 +29,7 @@ import ctypes
 import io
 import json
 import logging
+import math
 import time
 from typing import Any
 
@@ -40,7 +41,7 @@ from PIL import Image as PILImage
 from windows_mcp import uia
 from windows_mcp.desktop import control_overlay, recipes as recipe_store
 from windows_mcp.desktop import virtual_pointer as vp
-from windows_mcp.desktop import focus_recovery as focus
+from windows_mcp.desktop import excel_guard, focus_recovery as focus, paste_verify
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
 from windows_mcp.desktop.window_access import input_warning, request_pointer, session_request
@@ -48,7 +49,6 @@ from windows_mcp.desktop.text_finder import (
     EscapeAbortedError,
     click_target,
     escape_guard,
-    find_all_text,
     find_ocr_lines,
     find_text,
     uia_action_by_point,
@@ -104,14 +104,31 @@ def _parse_steps(
     *,
     allow_empty: bool = False,
     max_steps: int = _MAX_BATCH_STEPS,
+    depth: int = 0,
 ) -> list[dict[str, Any]]:
     parsed = json.loads(value) if isinstance(value, str) else value
     if not isinstance(parsed, list) or (not allow_empty and not parsed):
         raise ValueError("steps 必须是非空数组，每项为包含 'op'（或别名 'action'）的对象。")
+    # A nested all-string group is shortcut shorthand. Validate every
+    # key before the first dispatch. Mixed groups and bare text are invalid.
+    flat = []
+    for i, entry in enumerate(parsed):
+        group = entry if isinstance(entry, list) else [entry]
+        if not group:
+            raise ValueError(f"steps[{i}] 为空组。")
+        shorthand = isinstance(entry, list) and all(isinstance(k, str) for k in group)
+        for j, item in enumerate(group):
+            if shorthand:
+                item = {"op": "shortcut", "shortcut": item}
+            if not isinstance(item, dict):
+                path = f"steps[{i}]" + (f"[{j}]" if isinstance(entry, list) else "")
+                raise ValueError(path + ' 必须是操作对象，例如 {"op":"shortcut","shortcut":"ctrl+home"}。')
+            flat.append((item, f"steps[{i}][{j}]" if isinstance(entry, list) else f"steps[{i}]"))
+    parsed = flat
     if len(parsed) > max_steps:
         raise ValueError(f"steps 数量不能超过 {max_steps} 步，当前为 {len(parsed)} 步。")
     normalized: list[dict[str, Any]] = []
-    for idx, step in enumerate(parsed):
+    for idx, (step, path) in enumerate(parsed):
         if not isinstance(step, dict):
             raise ValueError(f"第 {idx + 1} 步格式无效：必须是对象。")
         op_raw = step.get("op")
@@ -121,6 +138,69 @@ def _parse_steps(
             raise ValueError(f"第 {idx + 1} 步格式无效：缺少字符串 'op'（或 'action'）。")
         item = dict(step)
         item["op"] = op_raw.strip().lower()
+        if item["op"] == "await_excel":
+            if depth or idx != len(parsed) - 1 or not idx:
+                raise ValueError("await_excel 只能作为显式打开操作后的批次末步。")
+            excel_guard.workbook_name(item.get("name"))
+            _parse_wait(item.get("timeout"), 8)
+        if item["op"] == "exit_chart":
+            if (not isinstance(item.get("expected_sheet"), str) or not item["expected_sheet"].strip()
+                    or not isinstance(item.get("name"), str) or not item["name"].strip()
+                    or item.keys() - {"op", "action", "expected_sheet", "name"}):
+                raise ValueError("exit_chart 需要图表对象名 name 和返回的工作表 expected_sheet。")
+        if item["op"] == "rename_sheet":
+            excel_guard.check_sheet_names(item.get("expected_sheet"), item.get("name"))
+            if item.keys() - {"op", "action", "expected_sheet", "name"}:
+                raise ValueError("rename_sheet 只接受 expected_sheet 和 name。")
+        if item["op"] == "type" and item.get("loc") is None:
+            raise ValueError(f"{path} type 需要 loc=[x,y]。当前焦点请用 paste。")
+        if item["op"] == "shortcut":
+            from windows_mcp.desktop.service import _shortcut_to_vks
+            try:
+                _shortcut_to_vks(str(item.get("shortcut", "")).strip())
+            except ValueError as exc:
+                raise ValueError(f"{path} 快捷键无效: {exc}") from exc
+        if item["op"] == "await_focus":
+            if not any(item.get(k) for k in ("class_name", "automation_id", "control_type", "name")):
+                raise ValueError("await_focus 需要至少一个焦点目标条件。")
+            _parse_wait(item.get("timeout"), 1.5)
+        if item["op"] == "paste":
+            _parse_wait(item.get("verify_timeout"), 1.5)
+            if any(k in item for k in ("strict_formulas", "expected_before", "expected_results")):
+                if item.get("loc") is not None:
+                    raise ValueError("网格核验须使用 loc=null。")
+                if "strict_formulas" in item:
+                    item["strict_formulas"] = _as_bool(item["strict_formulas"], "strict_formulas")
+                if "expected_before" in item and not isinstance(item["expected_before"], str):
+                    raise ValueError("expected_before 需要原值字符串。")
+                if "expected_results" in item:
+                    values = item["expected_results"]
+                    n = sum(len(line.split("\t")) for line in
+                            paste_verify.normalized(str(item.get("text", ""))).removesuffix("\n").split("\n"))
+                    if (not isinstance(values, list) or len(values) != n or
+                            any(v is not None and not isinstance(v, str) for v in values)):
+                        raise ValueError("expected_results 需逐格提供按行排列的字符串或 null。")
+            if item.get("loc") is not None and (item.get("expected_sheet") or item.get("expected_cell")):
+                raise ValueError("工作表粘贴必须使用 loc=null 和当前网格焦点。")
+            for flag in ("require_verified", "clear", "press_enter"):
+                if flag in item:
+                    _as_bool(item[flag], flag)
+            if not str(item.get("text", "")) or "\x00" in str(item["text"]):
+                raise ValueError("paste 需要非空、不含 NUL 的文本。")
+        for param in ("duration", "wait_after"):
+            if param in item:
+                _parse_wait(item[param])
+        children = {"if_text": ("then", "else"), "while_not_text": ("steps",)}.get(item["op"], ())
+        if children and depth >= _MAX_CONTROL_DEPTH:
+            raise ValueError(f"steps[{idx}] 流程控制嵌套深度超过上限 {_MAX_CONTROL_DEPTH}。")
+        if item["op"] == "while_not_text" and not item.get("steps"):
+            raise ValueError(f"steps[{idx}].steps 不能为空。")
+        for key in children:
+            if item.get(key):
+                try:
+                    item[key] = _parse_steps(item[key], max_steps=_MAX_NESTED_STEPS, depth=depth+1)
+                except ValueError as exc:
+                    raise ValueError(f"steps[{idx}].{key}: {exc}") from exc
         normalized.append(item)
     return normalized
 
@@ -142,7 +222,7 @@ def _parse_wait(value: Any, default: float = _DEFAULT_WAIT_AFTER) -> float:
     if isinstance(value, bool):
         raise ValueError("wait_after / duration 必须是数字。")
     seconds = float(value)
-    if seconds < 0 or seconds > _MAX_WAIT_SECONDS:
+    if not math.isfinite(seconds) or seconds < 0 or seconds > _MAX_WAIT_SECONDS:
         raise ValueError(f"等待时间必须在 0 到 {_MAX_WAIT_SECONDS} 秒之间。")
     return seconds
 
@@ -291,8 +371,32 @@ def _fast_scroll(
     return f"scroll({st},{dr}x{n})"
 
 
-def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
-    """通过剪贴板粘贴文本（按序列号谨慎恢复原纯文本剪贴板），适合自绘输入控件。"""
+def _clipboard_before_write(guard):
+    before = _clipboard_seq()
+    for attempt in range(2):
+        guard()
+        prior = uia.GetClipboardSnapshot()
+        if before < 0 or _clipboard_seq() != before:
+            paste_verify.reject("剪贴板已变化，未粘贴")
+        if prior is not None:
+            return before, prior
+        if not attempt:
+            activity.count("clipboard_busy_rechecks")
+            _sleep_interruptible(.035)
+    paste_verify.reject("剪贴板仍被占用，未粘贴")
+
+
+def _restore_clipboard(seq, text, prior):
+    try:
+        if seq >= 0 and _clipboard_seq() == seq and uia.GetClipboardText() == text:
+            if not uia.SetClipboardSnapshot(prior, expected_sequence=seq):
+                activity.count("clipboard_restore_skipped")
+    except Exception:
+        activity.count("clipboard_restore_skipped")
+
+
+def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float, *, expected=None) -> str:
+    """Paste once, verify before Enter, and restore only our own clipboard."""
     loc_raw = step.get("loc")
     text = str(step.get("text", ""))
     clear_all = _as_bool(step.get("clear", step.get("clear_all", False)), "clear")
@@ -308,39 +412,46 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
         uia.AbsoluteMouseEvent(0, x, y)
         uia.Click(x, y, waitTime=0.04)
 
-    had_prev = False
-    prev_text = ""
+    if not text or "\x00" in text:
+        raise ValueError("paste 需要非空、不含 NUL 的文本。")
+    timeout = _parse_wait(step.get("verify_timeout"), 1.5)
+    required = _as_bool(step.get("require_verified", True), "require_verified") or press_enter
+    receipt = paste_verify.Receipt.prepare(owner, text, clear_all, required, expected, step=step)
+    excel_guard.guard_save_as(receipt.hwnd, text)
+    if step.get("expected_sheet"):
+        _sheet_context(receipt.hwnd, step["expected_sheet"])
+    if step.get("expected_cell"):
+        control = receipt.element
+        if (control is None or control.ClassName != "XLSpreadsheetCell"
+                or control.AutomationId != step["expected_cell"]):
+            paste_verify.reject("粘贴起点不符，未写入")
+    before, prior = _clipboard_before_write(receipt.guard)
+    receipt.guard(check_element=True)
+    if not uia.SetClipboardText(text, expected_sequence=before):
+        paste_verify.reject("剪贴板写入失败")
+    seq = _clipboard_seq()
     try:
-        prev_text = uia.GetClipboardText() or ""
-        had_prev = True
-    except Exception:
-        pass
-
-    seq_after_write = -1
-    try:
-        uia.SetClipboardText(text)
-        seq_after_write = _clipboard_seq()
         if clear_all:
+            receipt.guard(check_element=True)
             desktop.shortcut("ctrl+a")
-            _sleep_interruptible(0.02)
+            _sleep_interruptible(.02)
+            receipt.guard(check_element=True)
+        if seq < 0 or _clipboard_seq() != seq or uia.GetClipboardText() != text:
+            paste_verify.reject("剪贴板内容变化")
+        receipt.guard(check_element=True, before_write=True)
+        if _clipboard_seq() != seq:
+            paste_verify.reject("派发前剪贴板已变化")
         desktop.shortcut("ctrl+v")
-        _sleep_interruptible(0.05)
+        result = receipt.verify(_sleep_interruptible, timeout)
         if press_enter:
             escape_guard.check()
+            receipt.guard(check_element=True)
             desktop.shortcut("enter")
     finally:
-        # 仅在剪贴板未被用户外部改写时才恢复原纯文本，避免覆盖用户刚复制的新内容
-        if had_prev and (seq_after_write == -1 or _clipboard_seq() == seq_after_write):
-            try:
-                time.sleep(0.02)
-                uia.SetClipboardText(prev_text)
-            except Exception:
-                pass
-
+        _restore_clipboard(seq, text, prior)
     owner.record_step_current()
-    if wait_after > 0:
-        _sleep_interruptible(wait_after)
-    return f"paste(len={len(text)}{',enter' if press_enter else ''})"
+    _sleep_interruptible(wait_after)
+    return f"paste({result},len={len(text)})"
 
 
 def _sleep_interruptible(seconds: float) -> None:
@@ -351,6 +462,7 @@ def _sleep_interruptible(seconds: float) -> None:
     deadline = time.monotonic() + seconds
     while True:
         escape_guard.check()
+        get_controller().checkpoint_current()
         rem = deadline - time.monotonic()
         if rem <= 0:
             break
@@ -419,18 +531,167 @@ def _resolve_step_scope(
     return eff_window, eff_hwnd, eff_region
 
 
+def _bind_foreground(cfg, hwnd, name):
+    cfg.pop("excel_ribbon", None)
+    cfg.pop("key_chain", None)
+    session = cfg.get("focus")
+    if session:
+        session.checkpoint()
+    if int(ctypes.windll.user32.GetForegroundWindow() or 0) != hwnd or input_warning(hwnd):
+        raise focus.StopFocus("[FOCUS_CHANGED] 新窗口不在前台或权限不符。")
+    if session:
+        session.pin(hwnd)
+        session.last_input = session.owner.shared_input_at
+        cfg.pop("lost_context", None)
+    cfg["default_window"] = name
+    if not cfg.get("explicit_expect"):
+        cfg["expect_window"] = name
+
+
+def _await_window(cfg, step):
+    """Follow an explicitly named dialog, return or rename without activating anything."""
+    session = cfg.get("focus")
+    parent = step.get("op") == "await_parent"
+    name = str(step.get("name") or "").strip()
+    if parent:
+        if session and session.target and not session.parent:
+            # The native owner can become available after the dialog first appears.
+            candidate = focus.dialog_owner(session.target[0])
+            if candidate and candidate in cfg.get("window_history", ()):
+                session.parent = candidate
+        if not session or not session.parent:
+            raise focus.StopFocus("[TARGET_CHANGED] 未记录可验证的同进程直接父窗口。")
+        name = f"hwnd:{session.parent[0]}"
+    if not session or not session.target or not name or "|" in name:
+        raise focus.StopFocus("[TARGET_CHANGED] await_window 需要已绑定的虚拟指针批次和完整标题。")
+    previous = session.target[0]
+    history = cfg.setdefault("window_history", set())
+    history.add(previous[:4])
+    deadline = time.monotonic() + min(15, _parse_wait(step.get("timeout"), 3))
+    last = None
+    while time.monotonic() < deadline:
+        session.checkpoint()
+        by_handle = name.lower().startswith("hwnd:")
+        matches = [w for w in find_matching_windows(name) if by_handle or w["title"] == name]
+        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        if len(matches) > 1 and (fg, *previous[1:4]) in history:
+            # Save As may rename the already pinned window to a duplicate title.
+            matches = [w for w in matches if w["hwnd"] == fg]
+        if len(matches) > 1:
+            raise focus.StopFocus(f"[WINDOW_AMBIGUOUS] 指定 hwnd:编号 {[w['hwnd'] for w in matches[:8]]}")
+        if (matches and matches[0]["hwnd"] == fg
+                and (not parent or not focus.gui.IsWindowVisible(previous[0]))):
+            if parent and (not focus.gui.IsWindowEnabled(fg) or focus.gui.IsIconic(fg)):
+                last = None
+                time.sleep(.04)
+                continue
+            key = focus.window_key(fg)
+            if parent and key[0][:4] != session.parent:
+                raise focus.StopFocus("[TARGET_CHANGED] 原父窗口身份已变化。")
+            if key[0][1:4] != previous[1:4]:
+                raise focus.StopFocus("[TARGET_CHANGED] 跨进程请显式 switch。")
+            if key == last and (by_handle or key[1] == name):
+                if parent and cfg.get("explicit_expect"):
+                    error = _check_expect_window(cfg["expect_window"], 0)
+                    if error:
+                        raise focus.StopFocus(error)
+                _bind_foreground(cfg, fg, f"hwnd:{fg}")
+                if parent and focus.gui.GetClassName(fg) == "XLMAIN":
+                    # The native owner can return before Excel finishes
+                    # transferring keyboard focus out of its dialog.
+                    _sleep_interruptible(.075)
+                    excel_guard.check_target(session, fg)
+                if not parent and not session.parent and fg != previous[0]:
+                    session.parent = focus.modal_predecessor(fg, previous)
+                if parent:
+                    activity.count("parent_returns")
+                return f"{'await_parent' if parent else 'await_window'}({name!r})"
+            last = key
+        else:
+            last = None
+        time.sleep(.04)
+    fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    raise focus.StopFocus(f"[WINDOW_TIMEOUT] 预期窗口未就绪，前台 hwnd:{fg}，未重放快捷键。")
+
+
+def _follow_closed_dialog(cfg):
+    """Only follow a previously bound, explicit owner for trailing waits/observation."""
+    session = cfg.get("focus")
+    if (not session or not session.target or not session.parent or cfg.get("explicit_expect")
+            or session.parent not in cfg.get("window_history", ())
+            or focus.gui.IsWindowVisible(session.target[0][0])):
+        return
+    _await_window(cfg, {"op": "await_parent", "timeout": 1.5})
+    cfg["returned_owner"] = session.target[0][0]
+
+
+def _sheet_context(hwnd, expected, *, settle=0):
+    deadline = time.monotonic() + settle
+    owner = get_controller()
+    stamp = owner.shared_input_at
+    while True:
+        if owner.shared_input_at != stamp:
+            raise focus.StopFocus("[FOCUS_CHANGED] 核对工作表期间出现用户输入。")
+        try:
+            return _assert_sheet(hwnd, expected)
+        except focus.StopFocus:
+            if time.monotonic() >= deadline or focus.gui.GetForegroundWindow() != hwnd:
+                raise
+            activity.count("view_polls")
+            _sleep_interruptible(.035)
+
+
+def _assert_sheet(hwnd, expected):
+    """A title alone cannot distinguish a sheet from Backstage or another tab."""
+    if not expected:
+        return
+    try:
+        desk = focus.gui.FindWindowEx(hwnd, 0, "XLDESK", None)
+        if (desk and focus.gui.IsWindowVisible(desk)
+                and focus.gui.GetForegroundWindow() == hwnd and not input_warning(hwnd)):
+            cell = uia.GetFocusedControl()
+            if (cell and cell.ProcessId == focus.window_pid(hwnd)
+                    and cell.ClassName == "XLSpreadsheetCell" and not cell.IsOffscreen):
+                sheet = cell.GetParentControl().GetParentControl()
+                if (sheet.AutomationId == expected and focus.gui.GetForegroundWindow() == hwnd
+                        and focus.gui.IsWindowVisible(desk)):
+                    return
+    except Exception:
+        pass
+    raise focus.StopFocus("[VIEW_MISMATCH] 无法确认目标工作表和网格焦点，操作已拦截。")
+
+
+def _menu_closed(session, pinned):
+    hwnd = pinned[0][0]
+    for _ in range(2):
+        _sleep_interruptible(.018)
+        if (session.last_input != session.owner.shared_input_at
+                or focus.gui.GetForegroundWindow() != hwnd or focus.window_key(hwnd) != pinned
+                or input_warning(hwnd)):
+            return False
+    return True
+
+
 def _before_step(cfg, step, idx):
+    cfg.pop("menu", None)
     session = cfg.get("focus")
     expected = cfg.get("expect_window")
     if session:
         session.checkpoint()
-    if step["op"] in ("switch", "ensure_window"):
+    if step["op"] in ("switch", "ensure_window", "await_window", "await_parent", "await_excel"):
+        if session:
+            session.wait_shared(step["op"])
         return
     if session:
         patterns = _parse_expect_windows(expected)
-        if patterns:
+        pinned = session.target if isinstance(session.target, tuple) else None
+        if pinned and patterns == [f"hwnd:{pinned[0][0]}"] and focus.gui.IsWindow(pinned[0][0]):
+            hwnd = pinned[0][0]
+        elif patterns:
             found = find_matching_windows("|".join(patterns))
-            if len(found) != 1:
+            if len(found) > 1:
+                raise focus.StopFocus(f"[WINDOW_AMBIGUOUS] 请指定 hwnd:编号 {[w['hwnd'] for w in found[:8]]}")
+            if not found:
                 raise focus.StopFocus("[TARGET_CHANGED] 无法唯一确认原窗口。")
             hwnd = found[0]["hwnd"]
         elif session.target:
@@ -439,10 +700,187 @@ def _before_step(cfg, step, idx):
             hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
         if not hwnd:
             raise focus.StopFocus("[TARGET_CHANGED] 无可用前台窗口。")
+        shortcut = step.get("shortcut", "") if step["op"] == "shortcut" else ""
+        original_resumes = session.resumes
+        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        if ((shortcut or step["op"] == "wait") and pinned and hwnd == pinned[0][0] and not cfg.get("explicit_expect")
+                and cfg.get("key_chain") == hwnd and not step.get("window")
+                and "+" not in shortcut
+                and focus.owned_menu(fg, pinned)):
+            session.wait_shared(step["op"])
+            if session.last_input != session.owner.shared_input_at or session.resumes != original_resumes:
+                raise focus.StopFocus("[POPUP_FOCUS] 菜单交互已中断，未继续发送快捷键。")
+            if focus.owned_menu(fg, pinned) and focus.gui.GetForegroundWindow() == fg:
+                cfg["menu"] = fg
+                return
+            # A closing ribbon popup can disappear between the two read-only
+            # checks. Only a passive wait or Escape can follow it back, never
+            # a key tip, Enter or an action on a new popup.
+            if (step["op"] != "wait" and shortcut.lower() != "esc") or not _menu_closed(session, pinned):
+                raise focus.StopFocus("[POPUP_FOCUS] 菜单已变化，未继续发送快捷键。")
         session.before(hwnd, step["op"])
+        if isinstance(session, focus.Session):
+            if session.resumes != original_resumes or session.last_input != session.owner.shared_input_at:
+                cfg["lost_context"] = True
+                cfg.pop("key_chain", None)
+            session.last_input = session.owner.shared_input_at
+            if shortcut and cfg.get("lost_context") and focus.unsafe_continuation(shortcut):
+                activity.count("context_stops")
+                raise focus.StopFocus("[CONTEXT_LOST] 焦点恢复后菜单或选区不确定，未输入。")
+        # HWND has already been resolved and checked against the live process.
+        # Keep the final foreground check without repeating the same enumeration.
+        if patterns == [f"hwnd:{hwnd}"] and int(ctypes.windll.user32.GetForegroundWindow() or 0) == hwnd:
+            return
     error = _check_expect_window(expected, idx)
     if error:
         raise focus.StopFocus(error)
+
+
+def _exit_chart(desktop, step, cfg):
+    """Explicitly leave only the selected, named chart. Never dismiss edits."""
+    session = cfg.get("focus")
+    if not session or not session.target or not cfg.get("default_window") or cfg.get("lost_context"):
+        raise focus.StopFocus("[CONTEXT_LOST] 需要连续绑定的 Excel 窗口。")
+    hwnd, pid = session.target[0][:2]
+    if focus.gui.GetClassName(hwnd) != "XLMAIN":
+        raise focus.StopFocus("[TARGET_CHANGED] 目标不是 Excel。")
+    expected = step["expected_sheet"]
+    deadline = time.monotonic() + .45
+    while True:
+        excel_guard.check_target(session, hwnd)
+        ctrl = uia.GetFocusedControl()
+        if ctrl and ctrl.ProcessId == pid and ctrl.IsEnabled and not ctrl.IsOffscreen:
+            if ctrl.ClassName == "XLSpreadsheetCell":
+                _sheet_context(hwnd, expected)
+                excel_guard.check_target(session, hwnd)
+                return "exit_chart(already_grid)"
+            if ctrl.ControlTypeName == "ImageControl" and ctrl.Name == step["name"]:
+                break
+        if time.monotonic() >= deadline:
+            raise focus.StopFocus("[CONTEXT_LOST] 未确认指定图表或目标网格，未发送按键。")
+        _sleep_interruptible(.035)
+    vp.check_buttons()
+    current = uia.GetFocusedControl()
+    if (not current or not uia.ControlsAreSame(ctrl, current) or current.ProcessId != pid
+            or current.ControlTypeName != "ImageControl" or current.Name != step["name"]
+            or current.IsOffscreen or not current.IsEnabled):
+        raise focus.StopFocus("[CONTEXT_LOST] 图表焦点变化，未发送按键。")
+    excel_guard.check_target(session, hwnd)
+    escape_guard.mark_ai_esc(.35)
+    desktop.shortcut("esc")
+    escape_guard.flush_after_ai_esc()
+    try:
+        _sheet_context(hwnd, expected, settle=.18)
+    except focus.StopFocus as exc:
+        if "[VIEW_MISMATCH]" not in str(exc):
+            raise
+        # A ribbon animation and UIA may finish in either order. Only accept a
+        # stable native grid pane. Never reissue our Escape or repeat a write.
+        previous_pane = False
+        for _ in range(16):
+            excel_guard.check_target(session, hwnd)
+            pane = excel_guard.grid_pane(hwnd, pid)
+            if pane and previous_pane:
+                vp.check_buttons()
+                excel_guard.check_target(session, hwnd)
+                activity.count("chart_grid_navigation")
+                desktop.shortcut("ctrl+home")
+                _sheet_context(hwnd, expected, settle=.85)
+                activity.count("chart_grid_returns")
+                break
+            if not pane:
+                cell = uia.GetFocusedControl()
+                if cell and cell.ClassName == "XLSpreadsheetCell":
+                    _sheet_context(hwnd, expected)
+                    break
+                if cell and cell.ControlTypeName == "EditControl":
+                    raise
+            previous_pane = pane
+            _sleep_interruptible(.04)
+        else:
+            raise focus.StopFocus("[VIEW_MISMATCH] 退出图表后未确认工作表窗格，未继续导航。") from exc
+    excel_guard.check_target(session, hwnd)
+    return "exit_chart(verified=grid)"
+
+
+def _rename_sheet(desktop, owner, step, cfg, depth):
+    """Excel exposes the tab editor as an opaque pane. Verify the committed
+    sheet at the original grid anchor instead of treating Ctrl+V as success.
+    """
+    session = cfg.get("focus")
+    if not session or not session.target or not cfg.get("default_window"):
+        raise focus.StopFocus("[TARGET_CHANGED] rename_sheet 需要绑定 Excel 窗口及虚拟指针。")
+    hwnd = session.target[0][0]
+    original = session.target[0][:4]
+    old, name = step["expected_sheet"], step["name"]
+    excel_guard.check_sheet_names(old, name)
+    _sheet_context(hwnd, old, settle=.45)
+    start = paste_verify.address(uia.GetFocusedControl())
+    if (focus.gui.GetClassName(hwnd) != "XLMAIN" or not start
+            or start[:2] != (original[1], old)):
+        raise focus.StopFocus("[VIEW_MISMATCH] 工作表原名或起点不符。")
+    stamp = owner.shared_input_at
+
+    def guard():
+        excel_guard.check_target(session, hwnd)
+        if owner.shared_input_at != stamp or session.target[0][:4] != original:
+            raise focus.StopFocus("[CONTEXT_LOST] 改名期间用户操作或窗口身份变化。")
+
+    guard()
+    for key in ("alt", "h", "o", "r"):
+        command = {"op": "shortcut", "shortcut": key}
+        _before_step(cfg, command, 0)
+        if owner.shared_input_at != stamp:
+            raise focus.StopFocus("[CONTEXT_LOST] 改名期间用户操作。")
+        _run_step(desktop, owner, command, ctx_cfg=cfg, depth=depth)
+    cfg.pop("excel_ribbon", None)
+    cfg.pop("key_chain", None)
+    deadline = time.monotonic() + .6
+    while True:
+        guard()
+        editor = excel_guard.tab_editor(hwnd)
+        if editor:
+            break
+        if time.monotonic() >= deadline:
+            raise focus.StopFocus("[CONTEXT_LOST] 无法确认表名编辑框，未写入。")
+        _sleep_interruptible(.025)
+
+    def in_editor():
+        guard()
+        if excel_guard.tab_editor(hwnd) != editor:
+            raise focus.StopFocus("[CONTEXT_LOST] 工作表编辑框已变化，未继续。")
+
+    before, prior = _clipboard_before_write(in_editor)
+    in_editor()
+    if not uia.SetClipboardText(name, expected_sequence=before):
+        paste_verify.reject("剪贴板写入失败")
+    seq = _clipboard_seq()
+    try:
+        if seq < 0 or uia.GetClipboardText() != name:
+            paste_verify.reject("剪贴板内容变化")
+        in_editor()
+        if _clipboard_seq() != seq:
+            paste_verify.reject("派发前剪贴板变化")
+        desktop.shortcut("ctrl+v")
+        _sleep_interruptible(.06)
+        in_editor()
+        desktop.shortcut("enter")
+        deadline = time.monotonic() + 1.2
+        while True:
+            guard()
+            try:
+                after = paste_verify.address(uia.GetFocusedControl())
+            except (OSError, AttributeError, ctypes.COMError):
+                after = None
+            if after == (original[1], name, start[2]):
+                guard()
+                activity.count("sheet_renames")
+                return "rename_sheet(verified=sheet)"
+            if time.monotonic() >= deadline:
+                paste_verify.reject("改名已派发但未确认新表名及原单元格")
+            _sleep_interruptible(.035)
+    finally:
+        _restore_clipboard(seq, name, prior)
 
 
 def _run_nested_steps(
@@ -479,13 +917,39 @@ def _run_step(
     escape_guard.check()
     _charge_op(cfg, 1)
 
+    if op not in ("wait", "shortcut"):
+        cfg.pop("excel_ribbon", None)
+        cfg.pop("key_chain", None)
+    if op == "exit_chart":
+        return _exit_chart(desktop, step, cfg)
+    if op == "rename_sheet":
+        return _rename_sheet(desktop, owner, step, cfg, depth)
+    if op == "await_excel":
+        if "excel_pids" not in cfg or not cfg.get("focus"):
+            raise focus.StopFocus("[TARGET_CHANGED] 缺少独立实例预检。")
+        hwnd, pid = excel_guard.await_instance(
+            cfg["focus"], step["name"], cfg["excel_pids"], cfg["excel_input"],
+            _parse_wait(step.get("timeout"), 8),
+        )
+        _bind_foreground(cfg, hwnd, f"hwnd:{hwnd}")
+        activity.count("excel_instances")
+        return f"await_excel(hwnd:{hwnd},pid={pid})"
+    if op in ("await_window", "await_parent"):
+        return _await_window(cfg, step)
+
     if op in {"click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
               "paste", "type", "shortcut", "scroll", "drag", "move"}:
         if vp.enabled():
             vp.check_buttons()
         fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
         bound = step.get("window") or cfg.get("default_window")
-        dest = resolve_window_hwnd(bound)[0] if bound else fg
+        verified = cfg.get("focus") and cfg["focus"].target and cfg["focus"].target[0][0] == fg
+        if cfg.get("menu"):
+            if fg != cfg["menu"] or not focus.owned_menu(fg, cfg["focus"].target):
+                raise focus.StopFocus("[POPUP_FOCUS] 菜单退出，未继续发送快捷键。")
+            dest = fg
+        else:
+            dest = fg if not bound or (verified and bound == f"hwnd:{fg}") else resolve_window_hwnd(bound)[0]
         warning = input_warning(dest)
         if warning or not fg or fg != dest:
             raise _BatchYield(warning or "[FOCUS_CHANGED] 目标窗口未在前台，未派发输入。")
@@ -507,9 +971,14 @@ def _run_step(
             if warning:
                 raise _BatchYield(warning)
             owner.checkpoint_current()
-            if matches[0].get("iconic"):
-                ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(target_hwnd)), 9)  # SW_RESTORE
-            desktop.app(mode="switch", name=target_title)
+            if cfg.get("focus"):
+                cfg["focus"].switch_to(target_hwnd, target_title, op)
+            elif name.lower().startswith("hwnd:"):
+                focus.activate(target_hwnd)
+            else:
+                if matches[0].get("iconic"):
+                    ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(target_hwnd)), 9)
+                desktop.app(mode="switch", name=target_title)
             deadline = time.monotonic() + min(1.0, timeout)
             while time.monotonic() < deadline:
                 escape_guard.check()
@@ -519,13 +988,9 @@ def _run_step(
             if int(ctypes.windll.user32.GetForegroundWindow() or 0) != target_hwnd:
                 raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口。")
             owner.record_step_current()
-            cfg["default_window"] = cfg.get("default_window") or name
-            if cfg.get("expect_window") is None:
-                cfg["expect_window"] = name
-            if cfg.get("focus"):
-                cfg["focus"].pin(target_hwnd)
+            _bind_foreground(cfg, target_hwnd, f"hwnd:{target_hwnd}" if cfg.get("focus") else name)
             return f"ensure_window(switch:{target_title!r})"
-        if not allow_launch:
+        if not allow_launch or name.lower().startswith("hwnd:"):
             raise RuntimeError(f"ensure_window 未找到窗口 {name!r} (launch=False)。")
         owner.checkpoint_current()
         desktop.app(mode="launch", name=name)
@@ -542,15 +1007,40 @@ def _run_step(
                 if int(ctypes.windll.user32.GetForegroundWindow() or 0) != found[0]["hwnd"]:
                     _sleep_interruptible(0.08)
                     continue
-                cfg["default_window"] = cfg.get("default_window") or name
-                if cfg.get("expect_window") is None:
-                    cfg["expect_window"] = name
                 owner.record_step_current()
-                if cfg.get("focus"):
-                    cfg["focus"].pin(found[0]["hwnd"])
+                _bind_foreground(cfg, found[0]["hwnd"], name)
                 return f"ensure_window(launch:{found[0]['title']!r})"
             time.sleep(0.08)
         raise RuntimeError(f"ensure_window 启动 {name!r} 后在 {timeout:.1f}s 内未检测到窗口。")
+
+    if op == "await_focus":
+        # Read-only barrier for ribbon transitions and pane changes. Never
+        # send keys to force the requested element to appear.
+        session = cfg.get("focus")
+        if not session or not session.target:
+            raise focus.StopFocus("[TARGET_CHANGED] await_focus 需要已绑定窗口。")
+        target = session.target[0]
+        deadline = time.monotonic() + _parse_wait(step.get("timeout"), 1.5)
+        fields = {"class_name": "ClassName", "automation_id": "AutomationId",
+                  "control_type": "ControlTypeName", "name": "Name"}
+        while True:
+            session.checkpoint()
+            if (focus.gui.GetForegroundWindow() != target[0] or focus.window_stamp(target[0]) != target[:4]
+                    or session.last_input != owner.shared_input_at):
+                raise focus.StopFocus("[FOCUS_CHANGED] 焦点等待中窗口或用户输入变化。")
+            try:
+                ctrl = uia.GetFocusedControl()
+                matched = (ctrl and ctrl.ProcessId == target[1] and ctrl.IsEnabled and not ctrl.IsOffscreen
+                           and all(getattr(ctrl, attr) == step[k] for k, attr in fields.items() if step.get(k)))
+            except (OSError, AttributeError, ctypes.COMError):
+                matched = False
+            if (matched and focus.gui.GetForegroundWindow() == target[0]
+                    and session.last_input == owner.shared_input_at):
+                cfg.pop("lost_context", None)
+                return "await_focus(ok)"
+            if time.monotonic() >= deadline:
+                raise focus.StopFocus("[CONTEXT_LOST] 焦点未就绪，未派发后续输入。")
+            _sleep_interruptible(.035)
 
     if op == "expect":
         query = str(step.get("text", "")).strip()
@@ -592,7 +1082,7 @@ def _run_step(
         scroll_if_missing = _as_bool(step.get("scroll_if_missing", False), "scroll_if_missing")
         max_scrolls = max(0, min(10, int(step.get("max_scrolls", 4))))
         max_lines = max(5, min(120, int(step.get("max_lines", 40))))
-        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        read_window, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
         if eff_hwnd is None:
             eff_hwnd, _, _ = resolve_window_hwnd(None)
 
@@ -608,7 +1098,7 @@ def _run_step(
             )
             if not lines:
                 # UIA 树为空/无匹配章节时自动退回 OCR 行读取
-                ocr_rows = find_ocr_lines(region=eff_region)
+                ocr_rows = find_ocr_lines(hwnd=eff_hwnd, region=eff_region) if read_window else []
                 sec_low = str(section or "").strip().lower()
                 until_low = str(until or "").strip().lower()
                 collecting = not sec_low
@@ -652,7 +1142,9 @@ def _run_step(
         rev_raw = step.get("rev")
         rev_val = int(rev_raw) if rev_raw is not None and not isinstance(rev_raw, bool) else None
         optional = _as_bool(step.get("optional", False), "optional")
-        eff_window, _, _ = _resolve_step_scope(step, cfg)
+        # Cached coordinates are independently revalidated by runtime ID. There is
+        # no text/OCR search here, so enumerating every popup region is redundant.
+        eff_window = str(step.get("window") or "").strip() or cfg.get("default_window")
         el = get_cached_element(idx, window=eff_window, rev=rev_val)
         if not el:
             if optional:
@@ -1024,7 +1516,12 @@ def _run_step(
         return f"wait_text({query!r}@{hit['x']},{hit['y']},{hit['source']})"
 
     if op == "paste":
-        return _paste_text(desktop, owner, step, wait_after)
+        if cfg.get("focus") and owner.shared_input_at != cfg["focus"].last_input:
+            raise focus.StopFocus("[FOCUS_CHANGED] 粘贴前检测到用户输入，未写入。")
+        if cfg.get("lost_context") and step.get("loc") is None and not (
+                step.get("expected_sheet") and step.get("expected_cell")):
+            raise focus.StopFocus("[CONTEXT_LOST] 焦点恢复后请先确认粘贴起点。")
+        return _paste_text(desktop, owner, step, wait_after, expected=dest)
 
     if op == "drag":
         return _fast_drag(desktop, owner, step, wait_after)
@@ -1068,9 +1565,52 @@ def _run_step(
         is_esc = "esc" in [part.strip().lower() for part in shortcut.split("+")]
         if is_esc:
             escape_guard.mark_ai_esc(0.35)
+        if cfg.get("focus") and (fg != focus.gui.GetForegroundWindow()
+                                 or owner.shared_input_at != cfg["focus"].last_input):
+            raise focus.StopFocus("[FOCUS_CHANGED] 派发前焦点或用户输入发生变化。")
+        key = shortcut.lower()
+        session = cfg.get("focus")
+        if session and not cfg.get("menu") and key in ("alt", "ctrl+g", "f5"):
+            if focus.gui.GetClassName(fg) == "XLMAIN":
+                if key == "alt":
+                    if cfg.get("starts_excel_sequence") and excel_guard.on_ribbon_tab(session, fg):
+                        # A selected ribbon tab swallows the first Alt. Leave
+                        # only the verified tab, never a menu, edit or dialog.
+                        excel_guard.check_target(session, fg)
+                        escape_guard.mark_ai_esc(.35)
+                        desktop.shortcut("esc")
+                        escape_guard.flush_after_ai_esc()
+                        _sleep_interruptible(.08)
+                        excel_guard.check_target(session, fg)
+                        child = excel_guard.focused_child(fg)
+                        if not child or focus.gui.GetClassName(child) != "EXCEL7":
+                            raise focus.StopFocus("[CONTEXT_LOST] 功能区仍占焦点，未继续。")
+                        activity.count("ribbon_resets")
+                    cfg["excel_ribbon"] = fg
+                else:
+                    excel_guard.require_grid_for_goto(session, fg)
+        if key != "alt" and cfg.get("excel_ribbon"):
+            if key in ("esc", "enter") or "+" in key:
+                cfg.pop("excel_ribbon", None)
+            elif not cfg.get("menu") and len(key) == 1:
+                excel_guard.require_ribbon(session, cfg["excel_ribbon"])
+        if session and (fg != focus.gui.GetForegroundWindow()
+                        or owner.shared_input_at != session.last_input):
+            raise focus.StopFocus("[FOCUS_CHANGED] 检查后焦点或用户输入变化。")
         desktop.shortcut(shortcut)
+        if cfg.get("menu"):
+            activity.count("menu_steps")
+        if cfg.get("focus") and (shortcut.lower().split("+")[0] == "alt" or cfg.get("key_chain")):
+            cfg["key_chain"] = cfg["focus"].target[0][0]
+        if shortcut.lower() in ("alt", "esc", "ctrl+home"):
+            cfg.pop("lost_context", None)
+        if "wait_after" not in step and shortcut.lower() in ("up", "down", "left", "right", "home", "end"):
+            wait_after = .008 if not cfg.get("menu") else wait_after
         if is_esc:
             escape_guard.flush_after_ai_esc()
+            if cfg.get("menu") and "wait_after" not in step:
+                # Let Win32 restore the ribbon owner before the next key.
+                wait_after = .09
         if wait_after > 0:
             _sleep_interruptible(wait_after)
         return f"shortcut({shortcut})"
@@ -1096,20 +1636,38 @@ def _run_step(
     if op == "wait":
         duration = _parse_wait(step.get("duration"), 0.2)
         owner.checkpoint_current()
-        _sleep_interruptible(duration)
+        session = cfg.get("focus")
+        if session and isinstance(session, focus.Session):
+            # A press halfway through a long wait must start the shared
+            # budget now, even if this is the last step of the batch.
+            end = time.monotonic() + duration
+            while (remaining := end - time.monotonic()) > 0:
+                _sleep_interruptible(min(.04, remaining))
+                if owner.shared_input_at != session.last_input:
+                    session.wait_shared("wait")
+                    cfg["lost_context"] = True
+                    cfg.pop("key_chain", None)
+                    session.last_input = owner.shared_input_at
+        else:
+            _sleep_interruptible(duration)
         owner.record_step_current()
         return f"wait({duration:.2f}s)"
 
     if op == "switch":
-        name = str(step.get("name", "")).strip()
+        name = str(step.get("name") or step.get("window") or "").strip()
         if not name:
             raise ValueError("switch 操作缺少 'name' 字段。")
         owner.checkpoint_current()
-        switch_hwnd = resolve_window_hwnd(name)[0]
+        switch_hwnd, switch_title, _ = resolve_window_hwnd(name)
         warning = input_warning(switch_hwnd)
         if warning:
             raise _BatchYield(warning)
-        desktop.app(mode="switch", name=name)
+        if cfg.get("focus"):
+            cfg["focus"].switch_to(switch_hwnd, switch_title, op)
+        elif name.lower().startswith("hwnd:"):
+            focus.activate(switch_hwnd)
+        else:
+            desktop.app(mode="switch", name=name)
         # 轮询确认目标窗口进入前台（最多 0.5s），切完立刻进入下一步
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
@@ -1122,8 +1680,7 @@ def _run_step(
         owner.record_step_current()
         if wait_after > 0:
             _sleep_interruptible(wait_after)
-        if cfg.get("focus"):
-            cfg["focus"].pin(switch_hwnd)
+        _bind_foreground(cfg, switch_hwnd, f"hwnd:{switch_hwnd}" if cfg.get("focus") else name)
         return f"switch({name})"
 
     raise ValueError(
@@ -1233,7 +1790,7 @@ def _brief_details(steps, summaries):
     simple = {"click", "move", "drag", "type", "paste", "scroll", "wait", "shortcut", "click_idx"}
     return [line for step, line in zip(steps, summaries, strict=True)
             if step["op"] not in simple or "skipped" in line or "warning" in line.lower()
-            or "已重定位" in line or ". FAILED(" in line or ". YIELD:" in line]
+            or "verified=" in line or "已重定位" in line or ". FAILED(" in line or ". YIELD:" in line]
 
 
 def register(mcp, *, get_desktop, get_analytics):
@@ -1250,14 +1807,17 @@ def register(mcp, *, get_desktop, get_analytics):
     )
     @with_analytics(get_analytics(), "Batch-Tool", run_sync_in_thread=False)
     def batch_tool(
-        steps: list[dict[str, Any]] | str | None = None,
+        steps: list[Any] | str | None = None,
         expect_window: str | list[str] | None = None,
         window: str | None = None,
         stop_on_error: bool | str = True,
         return_state: bool | str = False,
+        state_query: str | None = None,
+        state_max_nodes: int = 240,
         wait_settled: bool | str = False,
         settle_timeout: float = 1.5,
         screenshot_after: bool | str = False,
+        expected_sheet: str | None = None,
         region: list[int] | str | None = None,
         display: list[int] | str | None = None,
         save_path: str | None = None,
@@ -1323,15 +1883,21 @@ def register(mcp, *, get_desktop, get_analytics):
             raise ValueError("请提供 steps 或 recipe（或使用 recipe_action='list'/'get'/'delete'）。")
 
         stop_flag = _as_bool(stop_on_error, "stop_on_error")
-        want_state = _as_bool(return_state, "return_state")
+        want_state = _as_bool(return_state, "return_state") or bool(state_query)
         use_settle = _as_bool(wait_settled, "wait_settled")
         want_shot = _as_bool(screenshot_after, "screenshot_after")
         parsed_region = _as_region(region) if region is not None else None
         parsed_display = _as_int_list(display, "display") if display is not None else None
         win_bind = window.strip() if isinstance(window, str) and window.strip() else None
+        if expected_sheet is not None and (not expected_sheet.strip() or not (want_shot or save_path)):
+            raise ValueError("expected_sheet 需要工作表名称和截图请求。")
+        if want_shot or save_path:
+            if not win_bind or parsed_region is not None or parsed_display is not None:
+                raise ValueError("[WINDOW_ONLY] 截图须指定 window，禁止 region/display。尚未执行步骤。")
         eff_expect_window = expect_window if expect_window is not None else win_bind
         ctx_cfg: dict[str, Any] = {
             "expect_window": eff_expect_window,
+            "explicit_expect": expect_window is not None,
             "default_window": win_bind,
             "default_region": parsed_region,
             "ops_used": 0,
@@ -1385,7 +1951,14 @@ def register(mcp, *, get_desktop, get_analytics):
         if vp.enabled():
             session = focus.Session(owner, escape_guard, _as_bool(return_to_client, "return_to_client"))
             ctx_cfg["focus"] = session
+        if parsed_steps and parsed_steps[-1]["op"] == "await_excel":
+            if not session or not win_bind or expect_window is not None:
+                raise ValueError("await_excel 需要虚拟模式及唯一 window，不能覆盖 expect_window。")
+            import win32process
+            ctx_cfg["excel_input"] = owner.shared_input_at
+            ctx_cfg["excel_pids"] = frozenset(win32process.EnumProcesses())
         successful = 0
+        last_action = max((i for i, s in enumerate(parsed_steps, 1) if s["op"] != "wait"), default=0)
         for idx, step in enumerate(parsed_steps, start=1):
             activity.step(step["op"], successful, len(parsed_steps))
             try:
@@ -1396,10 +1969,19 @@ def register(mcp, *, get_desktop, get_analytics):
                 break
             owner.checkpoint_current()
             try:
+                if idx > last_action:
+                    _follow_closed_dialog(ctx_cfg)
                 _before_step(ctx_cfg, step, idx)
+                ctx_cfg["starts_excel_sequence"] = (
+                    step["op"] == "shortcut" and str(step.get("shortcut", "")).lower() == "alt"
+                    and idx < len(parsed_steps) and parsed_steps[idx]["op"] == "shortcut"
+                    and len(str(parsed_steps[idx].get("shortcut", ""))) == 1
+                )
                 summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
                 done_summaries.append(f"{idx}. {summary}")
                 successful += 1
+                if idx == len(parsed_steps) and (want_state or want_shot or save_path):
+                    _follow_closed_dialog(ctx_cfg)
             except focus.StopFocus as exc:
                 aborted_reason = str(exc)
                 break
@@ -1452,6 +2034,7 @@ def register(mcp, *, get_desktop, get_analytics):
         def finish(report):
             return session.finish(report) if session and succeeded else report
 
+        initial_bind = win_bind
         win_bind = ctx_cfg.get("default_window") or win_bind
         eff_expect_window = ctx_cfg.get("expect_window")
 
@@ -1463,7 +2046,7 @@ def register(mcp, *, get_desktop, get_analytics):
             saved_rec = recipe_store.save_recipe(
                 save_recipe,
                 raw_steps_template,
-                window=win_bind,
+                window=initial_bind,
                 description=recipe_description,
                 overwrite=True,
             )
@@ -1491,7 +2074,9 @@ def register(mcp, *, get_desktop, get_analytics):
                     state_window = "|".join(ew) if ew else None
                 state_txt, _hwnd, _reg = capture_window_state_text(
                     state_window,
-                    diff=True,
+                    query=state_query,
+                    max_nodes=state_max_nodes,
+                    diff=not bool(state_query),
                     wait_settled=use_settle,
                     settle_timeout=settle_timeout,
                     update_cache=True,
@@ -1501,21 +2086,6 @@ def register(mcp, *, get_desktop, get_analytics):
                 return f"[ESC_ABORT] Batch 急停（状态抓取阶段）: {exc}"
             except Exception as exc:
                 state_block = f"\n[State 抓取失败: {exc}]"
-            t_state = time.perf_counter() - state_t0
-        elif use_settle and want_shot:
-            # 仅为截图等待画面稳定时 update_cache=False，绝不污染模型持有的 Diff 基线和 [#idx]！
-            try:
-                capture_window_state_text(
-                    win_bind,
-                    diff=True,
-                    wait_settled=True,
-                    settle_timeout=settle_timeout,
-                    update_cache=False,
-                )
-            except EscapeAbortedError as exc:
-                return f"[ESC_ABORT] Batch 急停（稳定等待阶段）: {exc}"
-            except Exception:
-                pass
             t_state = time.perf_counter() - state_t0
 
         brief = activity.compact()
@@ -1549,19 +2119,25 @@ def register(mcp, *, get_desktop, get_analytics):
         detail = "\n".join(_brief_details(parsed_steps[:len(done_summaries)], done_summaries)
                            if brief else done_summaries)
         tail = recipe_saved_note + collected_block + state_block
+        if "returned_owner" in ctx_cfg:
+            tail = f"\n[PARENT] hwnd:{ctx_cfg['returned_owner']}" + tail
 
         if not want_shot and not save_path:
             header = _make_header(0.0)
             return finish((f"{header}\n{detail}" if detail else header) + tail)
 
-        # 若未显式传 region 但绑定了 window，自动抓取该窗口及同进程可见弹窗/菜单的合并矩形
-        shot_region = parsed_region
-        if shot_region is None and win_bind:
-            shot_region = get_window_capture_region(win_bind)
-
         shot_t0 = time.perf_counter()
         try:
             escape_guard.check()
+            if session and session.target:
+                expected_key = session.target[0]
+                if (resolve_window_hwnd(win_bind)[0] != expected_key[0]
+                        or focus.window_key(expected_key[0])[0][:4] != expected_key[:4]):
+                    raise focus.StopFocus("[TARGET_CHANGED] 后置截图窗口不匹配。")
+            if expected_sheet:
+                sheet_hwnd = resolve_window_hwnd(win_bind)[0]
+                shot_input = owner.shared_input_at
+                _sheet_context(sheet_hwnd, expected_sheet, settle=.65)
             capture_result = capture_desktop_state(
                 desktop,
                 use_vision=True,
@@ -1571,13 +2147,20 @@ def register(mcp, *, get_desktop, get_analytics):
                 width_reference_line=None,
                 height_reference_line=None,
                 display=parsed_display,
-                region=shot_region,
+                region=None,
+                window=win_bind,
                 tool_name="Batch tool",
+                preserve_native=bool(save_path),
+                visual_timeout=settle_timeout if use_settle else (.45 if expected_sheet else 0),
             )
             saved_path = None
+            if expected_sheet:
+                if owner.shared_input_at != shot_input:
+                    raise focus.StopFocus("[FOCUS_CHANGED] 截图期间用户输入发生变化，未输出。")
+                _sheet_context(sheet_hwnd, expected_sheet)
             raw_png = capture_result["screenshot_bytes"]
             if save_path:
-                saved_path = save_screenshot(raw_png, save_path)
+                saved_path = save_screenshot(capture_result.get("native_png") or raw_png, save_path)
 
             hard_limit = max(0, int(inline_max_bytes))
             encoded_bytes, out_fmt, coord_factor, out_size = _encode_image_bytes(
@@ -1593,7 +2176,7 @@ def register(mcp, *, get_desktop, get_analytics):
 
             # 硬上限最终校验：超过预算且开启内联限额时，显式返回省略标志而非静默塞回超额图
             if hard_limit > 0 and len(encoded_bytes) > hard_limit:
-                return finish(f"{report}\nImgOmitted(编码后 {len(encoded_bytes)}B 超过硬上限 {hard_limit}B，请缩小 region 后重试)")
+                return finish(f"{report}\nImgOmitted(编码后 {len(encoded_bytes)}B 超过硬上限 {hard_limit}B，请调低 max_width)")
 
             desktop_state = capture_result["desktop_state"]
             origin_x, origin_y = _image_origin(desktop_state)
@@ -1615,8 +2198,12 @@ def register(mcp, *, get_desktop, get_analytics):
         except EscapeAbortedError as exc:
             return f"[ESC_ABORT] Batch 急停（截图阶段）: {exc}"
         except Exception as exc:
-            logger.warning("Batch 后置截图失败", exc_info=True)
+            if isinstance(exc, focus.StopFocus):
+                activity.count("context_stops")
+            else:
+                logger.warning("Batch 后置截图失败", exc_info=True)
             t_shot = time.perf_counter() - shot_t0
             header = _make_header(t_shot)
             report = (f"{header}\n{detail}" if detail else header) + tail
+            report = report.replace("Batch 完成", "Batch 部分失败", 1)
             return finish(f"{report}\n后置截图失败: {exc}")

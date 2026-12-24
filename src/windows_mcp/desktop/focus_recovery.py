@@ -1,21 +1,54 @@
 """Bounded pre-dispatch recovery. No synthetic mouse/keyboard events or step replay."""
 
 import ctypes
+from collections import deque
+from contextlib import contextmanager
 import os
 import threading
 import time
 
 import win32api
 import win32gui as gui
+import win32process
 
 from windows_mcp.desktop import ai_client, operation_queue
-from windows_mcp.desktop.window_access import identity, input_warning
+from windows_mcp.desktop.window_access import identity, input_warning, process_info, window_pid
 from windows_mcp.infrastructure import activity
+
+_events = deque(maxlen=64)
+_event_lock = threading.Lock()
+
+
+def trace(event, **fields):
+    if event in ("focus_resume", "input_resume", "switch_resume"):
+        activity.count("resumes")
+    if event == "timeout":
+        activity.count("timeouts")
+    if event == "restore":
+        activity.count("restores")
+    if event == "returned":
+        activity.count("auto_returns")
+        activity.count("return_delay_ms", fields.get("delay_ms", 0))
+    if event == "return_failed":
+        activity.count("return_failures")
+    with _event_lock:
+        _events.append(dict(event=event, monotonic_ms=round(time.monotonic()*1000), **fields))
+
+
+def diagnostics(owner):
+    with _event_lock:
+        events = list(_events)
+    return dict(resume_idle_seconds=INTERVAL, batch_wait_limit_seconds=LIMIT,
+                auto_return_seconds=return_after(), takeover_idle_seconds=owner.idle_timeout_seconds,
+                last_input_monotonic_ms=round(owner.shared_input_at*1000),
+                last_input_kind=owner.shared_input_kind,
+                lease_expirations=getattr(owner, "lease_expirations", 0),
+                stall_seconds=getattr(owner, "call_lease_timeout_seconds", None), events=events)
+
 
 INTERVAL = 3
 LIMIT = 15
-READS = frozenset({"WindowState-Tool", "State-Tool", "Screenshot-Tool",
-                   "Wait-Tool", "WaitFor-Tool", "DisplayInventory-Tool"})
+READS = frozenset({"WindowState-Tool", "State-Tool"})
 STANDALONE = frozenset({"Click-Tool", "Type-Tool", "Shortcut-Tool", "Scroll-Tool", "Move-Tool"})
 
 
@@ -43,20 +76,21 @@ def idle():
 
 
 def activate(hwnd, deadline=None):
-    if gui.GetForegroundWindow() == hwnd:
+    if gui.GetForegroundWindow() == hwnd and not gui.IsIconic(hwnd):
         return True
     try:
         if not idle():
             return False
         # Respect the foreground lock. Never inject Alt, click or attach input queues.
-        if gui.IsIconic(hwnd):
+        restoring = gui.IsIconic(hwnd)
+        if restoring:
             ctypes.windll.user32.ShowWindowAsync(hwnd, 9)
         ctypes.windll.user32.SetForegroundWindow(hwnd)
         # Foreground requests across input queues can complete asynchronously.
-        until = time.monotonic() + 0.25
+        until = time.monotonic() + (0.8 if restoring else 0.25)
         if deadline is not None:
             until = min(until, deadline)
-        while gui.GetForegroundWindow() != hwnd:
+        while gui.GetForegroundWindow() != hwnd or gui.IsIconic(hwnd):
             remaining = until - time.monotonic()
             if remaining <= 0 or activity.cancelled():
                 return False
@@ -73,19 +107,122 @@ def window_key(hwnd):
         raise StopFocus("[TARGET_CHANGED] 原窗口已关闭、最小化或不可操作。") from None
 
 
+def window_stamp(hwnd):
+    """Identity only, including disabled owners and minimized windows. Never authorizes input."""
+    try:
+        pid = window_pid(hwnd)
+        birth, level, _ = process_info(pid)
+        return hwnd, pid, birth, level
+    except (OSError, gui.error):
+        raise StopFocus("[TARGET_CHANGED] 无法确认原窗口身份。") from None
+
+
+def dialog_owner(key):
+    try:
+        # Office uses invisible owner proxies. Follow only the same process
+        # through those proxies, never past another visible dialog.
+        hwnd = key[0]
+        for _ in range(6):
+            hwnd = gui.GetWindow(hwnd, 4)
+            if not hwnd or hwnd == key[0]:
+                break
+            stamp = window_stamp(hwnd)
+            if stamp[1:] != key[1:4]:
+                break
+            if gui.IsWindowVisible(hwnd):
+                return stamp if gui.GetAncestor(hwnd, 2) == hwnd else None
+    except (StopFocus, OSError, gui.error):
+        pass
+    return None
+
+
+def modal_predecessor(dialog, previous):
+    """Excel Zoom is owned by a hidden XLMAIN proxy, not the workbook.
+    Only the disabled, just-bound workbook in the very same UI thread may
+    be considered. await_parent still requires its exact foreground stamp.
+    """
+    try:
+        proxy = gui.GetWindow(dialog, 4)
+        hwnd = previous[0]
+        if (proxy and proxy != hwnd and gui.GetClassName(dialog) == "NUIDialog"
+                and gui.GetClassName(proxy) == gui.GetClassName(hwnd) == "XLMAIN"
+                and not gui.IsWindowVisible(proxy) and not gui.IsWindowEnabled(proxy)
+                and gui.IsWindowVisible(hwnd) and not gui.IsWindowEnabled(hwnd)
+                and win32process.GetWindowThreadProcessId(dialog)
+                == win32process.GetWindowThreadProcessId(proxy)
+                == win32process.GetWindowThreadProcessId(hwnd)
+                and window_stamp(hwnd) == previous[:4]):
+            return previous[:4]
+    except (StopFocus, OSError, gui.error):
+        pass
+    return None
+
+
+def owned_menu(hwnd, target):
+    """Only unnamed native menus in the pinned window's owner chain."""
+    try:
+        parent = target[0][0]
+        if (not hwnd or hwnd == parent or gui.GetClassName(hwnd) not in
+                {"Net UI Tool Window", "#32768", "MsoCommandBarPopup"}
+                or gui.GetWindowText(hwnd) or not gui.IsWindowEnabled(parent)
+                or not gui.IsWindowVisible(hwnd) or not gui.IsWindowEnabled(hwnd)
+                or window_stamp(hwnd)[1:] != target[0][1:4] or window_key(parent) != target
+                or input_warning(hwnd)):
+            return False
+        if gui.GetAncestor(hwnd, 3) == parent:
+            return True
+        # Excel may use a hidden XLMAIN proxy. Require proof that this exact
+        # workbook is the last active popup's owner, never just a matching PID.
+        proxy = gui.GetWindow(hwnd, 4)
+        return bool(proxy and not gui.IsWindowVisible(proxy)
+                    and gui.GetClassName(proxy) == gui.GetClassName(parent) == "XLMAIN"
+                    and win32process.GetWindowThreadProcessId(hwnd)
+                    == win32process.GetWindowThreadProcessId(proxy)
+                    == win32process.GetWindowThreadProcessId(parent)
+                    and ctypes.windll.user32.GetLastActivePopup(parent) == hwnd)
+    except (StopFocus, OSError, gui.error):
+        return False
+
+
+def unsafe_continuation(shortcut):
+    key = shortcut.strip().lower()
+    return len(key) == 1 or key in {"enter", "space", "delete", "backspace", "tab"}
+
+
 _pending_lock = threading.Lock()
 _pending = None
+_returned_host = None
 _readers = 0
-_last_read = 0.0
 
 
 def reading(start):
-    """A read or wait is still part of the desktop task. Status probes are not."""
-    global _readers, _last_read
+    """Never switch mid-read. Observation does not restart the write deadline."""
+    global _readers
     with _pending_lock:
         _readers += 1 if start else -1
-        if not start:
-            _last_read = time.monotonic()
+
+
+@contextmanager
+def observing():
+    """Protect just the live read. Never pin foreground across sleeps or HTTP."""
+    reading(True)
+    try:
+        yield
+    finally:
+        reading(False)
+
+
+def returned_to_host():
+    """An unbound keyboard continuation must not spill into the client."""
+    global _returned_host
+    with _pending_lock:
+        client = _returned_host
+        if client is None:
+            return False
+        if gui.GetForegroundWindow() != client.hwnd or ai_client.Client.read(client.hwnd) != client:
+            _returned_host = None
+            return False
+        return True
 
 
 def cancel_pending():
@@ -96,13 +233,29 @@ def cancel_pending():
             _pending = None
 
 
-def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=None):
+def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=None, serial=None, armed=None):
+    from windows_mcp.desktop.control import escape_since
     """No task, tool arguments or replay callback are retained."""
-    global _pending
-    started = time.monotonic()
+    global _pending, _returned_host
+    started = time.monotonic() if armed is None else armed
+    blocked = set()
+
+    def attempt():
+        requested = round((time.monotonic() - started) * 1000)
+        ok = activate(client.hwnd)
+        elapsed = round((time.monotonic() - started) * 1000)
+        trace("returned" if ok else "return_failed", elapsed_ms=elapsed,
+              requested_ms=requested, delay_ms=max(0, elapsed - round(delay * 1000)),
+              blocked_by=sorted(blocked), reason="confirmed" if ok else "foreground_unconfirmed")
+        return ok
 
     def ready():
-        return not _readers and time.monotonic() >= max(started, _last_read) + delay
+        if time.monotonic() < started + delay:
+            return False
+        if _readers:
+            blocked.add("read")
+            return False
+        return True
 
     def still_valid():
         if stop.is_set() or (cancelled is not None and cancelled.is_set()):
@@ -113,10 +266,10 @@ def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=N
         return gui.GetForegroundWindow() == hwnd and window_key(hwnd) == target and not input_warning(hwnd)
 
     try:
-        while not stop.wait(0.15):
+        while not stop.wait(min(.15, max(.005, started + delay - time.monotonic())) if delay else .15):
             if order is not None and operation_queue.shared().superseded(order):
                 return
-            if ctypes.windll.user32.GetAsyncKeyState(27) & 0x8001:
+            if escape_since(serial):
                 return
             fg = gui.GetForegroundWindow()
             if fg == client.hwnd or not gui.IsWindow(client.hwnd):
@@ -126,13 +279,15 @@ def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=N
             if target is not None:
                 if fg != target[0][0]:
                     return
+                if time.monotonic() > started + delay + 120:
+                    return
                 with _pending_lock:
                     if not ready():
                         continue
-                # Avoid a surprise switch long after the last interaction.
-                if time.monotonic() > max(started, _last_read) + delay + 120:
-                    return
             if not idle():
+                blocked.add("input")
+                if delay and stop.wait(.045):
+                    return
                 continue
             if ai_client.Client.read(client.hwnd) != client:
                 return
@@ -148,16 +303,27 @@ def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=N
                     with operation_queue.shared().turn(expected=order):
                         if (idle() and ai_client.Client.read(client.hwnd) == client
                                 and still_valid() and not operation_queue.superseded()):
-                            if not activate(client.hwnd) and idle():
+                            ok = attempt()
+                            if ok:
+                                _returned_host = client
+                            if not ok and idle():
                                 gui.FlashWindow(client.hwnd, True)
                     return
-                if not activate(client.hwnd):
+                ok = attempt()
+                if ok:
+                    _returned_host = client
+                if not ok:
                     if not idle():
                         continue
                     gui.FlashWindow(client.hwnd, True)
                 return
+    except operation_queue.QueueError:
+        trace("return_cancelled", reason="queue_changed")
+        return
     except Exception:
         # Never try another client if the original one is gone.
+        trace("return_failed", reason="target_unavailable",
+              elapsed_ms=round((time.monotonic()-started)*1000))
         return
     finally:
         with _pending_lock:
@@ -167,6 +333,10 @@ def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=N
 
 def defer_return(client, *, target=None, delay=0):
     global _pending
+    from windows_mcp.desktop.control import physical_escape_serial
+    serial = physical_escape_serial()
+    armed = time.monotonic()
+    trace("return_armed", delay_s=delay, due_ms=round((armed + delay)*1000))
     stop = threading.Event()
     with _pending_lock:
         if _pending is not None:
@@ -174,7 +344,7 @@ def defer_return(client, *, target=None, delay=0):
         _pending = stop
     threading.Thread(
         target=_wait_for_client,
-        args=(client, stop, operation_queue.ticket(), target, delay, activity.cancel_flag.get()),
+        args=(client, stop, operation_queue.ticket(), target, delay, activity.cancel_flag.get(), serial, armed),
         daemon=True, name="MCP delayed return"
     ).start()
 
@@ -225,9 +395,19 @@ class Session:
         self.return_enabled = enabled
         self.budget = LIMIT
         self.target = None
+        self.parent = None
         self.resumes = 0
         self.expired = False
         self.returned = False
+        self.last_input = getattr(owner, "shared_input_at", 0)
+
+    def timeout(self, reason, start):
+        self.expired = True
+        trace("timeout", reason=reason, budget_s=LIMIT,
+              elapsed_ms=round((time.monotonic()-start)*1000),
+              cumulative_ms=round((LIMIT-self.budget+time.monotonic()-start)*1000),
+              last_input_ms=round(getattr(self.owner, "shared_input_at", 0)*1000)
+              if reason == "input" else None)
 
     def checkpoint(self):
         self.guard.check()
@@ -237,14 +417,96 @@ class Session:
 
     def pin(self, hwnd):
         self.target = window_key(hwnd)
+        self.parent = dialog_owner(self.target[0])
+
+    def switch_to(self, hwnd, title, op):
+        """Explicit switch or initial restore. Only activation can be retried."""
+        self.checkpoint()
+        stamp = window_stamp(hwnd)
+        start = time.monotonic()
+        deadline = start + self.budget
+        attempts = 0
+        restored = bool(gui.IsIconic(hwnd))
+        try:
+            while time.monotonic() < deadline:
+                self.checkpoint()
+                if (window_stamp(hwnd) != stamp or gui.GetWindowText(hwnd) != title
+                        or not gui.IsWindowVisible(hwnd) or not gui.IsWindowEnabled(hwnd)
+                        or input_warning(hwnd)):
+                    raise StopFocus("[TARGET_CHANGED] 切换目标、标题或权限发生变化。")
+                ready = gui.GetForegroundWindow() == hwnd and not gui.IsIconic(hwnd)
+                if ready or (idle() and activate(hwnd, deadline)):
+                    self.checkpoint()
+                    key, current = window_key(hwnd)
+                    if (key[:4] != stamp or current != title or gui.GetForegroundWindow() != hwnd
+                            or input_warning(hwnd)):
+                        raise StopFocus("[TARGET_CHANGED] 切换后窗口身份不匹配。")
+                    if restored:
+                        trace("restore", elapsed_ms=round((time.monotonic()-start)*1000))
+                    if attempts:
+                        trace("switch_resume", elapsed_ms=round((time.monotonic()-start)*1000))
+                        self.resumes += 1
+                        activity.nested(op)
+                    return
+                attempts += 1
+                due = min(deadline, time.monotonic() + INTERVAL)
+                activity.waiting(deadline - time.monotonic())
+                while (remaining := due - time.monotonic()) > 0:
+                    self.checkpoint()
+                    time.sleep(min(.05, remaining))
+            # A failed explicit switch must not minimize the image of the previous app.
+            self.target = None
+            self.parent = None
+            self.timeout("switch", start)
+            raise StopFocus("[FOCUS_TIMEOUT] 切换未获确认，已用完本批等待预算。")
+        finally:
+            if attempts or restored:
+                self.budget = max(0, self.budget - (time.monotonic() - start))
+
+    def wait_shared(self, op):
+        """Charge cooperative pauses and focus recovery to the same batch budget."""
+        stamp = getattr(self.owner, "shared_input_at", 0)
+        if not isinstance(stamp, (float, int)) or not stamp:
+            return
+        if time.monotonic() - stamp >= INTERVAL and not self.owner._pressed and not self.owner._mouse_down:
+            return
+        start = time.monotonic()
+        deadline = start + self.budget
+        kind = getattr(self.owner, "shared_input_kind", "")
+        trace("input_pause", input_ms=round(stamp*1000), kind=kind if isinstance(kind, str) else "",
+              remaining_ms=round(self.budget*1000))
+        refresh = start
+        try:
+            while (now := time.monotonic()) < deadline:
+                self.checkpoint()
+                if now >= refresh:
+                    activity.waiting(deadline - now)
+                    refresh = now + 1
+                if (now - self.owner.shared_input_at >= INTERVAL
+                        and not self.owner._pressed and not self.owner._mouse_down):
+                    trace("input_resume", elapsed_ms=round((now-start)*1000),
+                          quiet_ms=round((now-self.owner.shared_input_at)*1000))
+                    self.resumes += 1
+                    activity.nested(op)
+                    return
+                remaining = INTERVAL - (now - self.owner.shared_input_at)
+                time.sleep(min(.05, deadline - now, remaining if remaining > 0 else .05))
+            self.timeout("input", start)
+            raise StopFocus("[FOCUS_TIMEOUT] 用户持续操作，累计等待已达 15 秒。")
+        finally:
+            self.budget = max(0, self.budget - (time.monotonic() - start))
 
     def before(self, hwnd, op):
         self.checkpoint()
         if self.target is None:
+            if gui.IsIconic(hwnd):
+                self.wait_shared(op)
+                self.switch_to(hwnd, gui.GetWindowText(hwnd), op)
             self.pin(hwnd)
         original, title = self.target
         if original[0] != hwnd:
             raise StopFocus("[TARGET_CHANGED] 目标窗口已更换。")
+        self.wait_shared(op)
         if gui.GetForegroundWindow() == hwnd:
             current, current_title = window_key(hwnd)
             if original[:4] != current[:4]:
@@ -252,6 +514,18 @@ class Session:
             # Title and layout can legitimately change during uninterrupted work.
             self.target = current, current_title
             return
+        # A modal dialog or menu may own focus. Never dismiss it by reactivating
+        # its parent and then sending the pending keystroke into the document.
+        def check_popup():
+            fg = gui.GetForegroundWindow()
+            if not fg or fg == hwnd:
+                return
+            if gui.IsWindow(hwnd) and (not gui.IsWindowEnabled(hwnd) or
+                    gui.GetAncestor(fg, 3) == gui.GetAncestor(hwnd, 3)):
+                raise StopFocus("[POPUP_FOCUS] 弹窗占用焦点，未派发。请按完整标题或句柄 await_window。")
+
+        check_popup()
+        trace("focus_pause")
         start = time.monotonic()
         deadline = start + self.budget
         try:
@@ -264,6 +538,14 @@ class Session:
                 due = min(deadline, next_check)
                 while (remaining := due - time.monotonic()) > 0:
                     self.checkpoint()
+                    check_popup()
+                    if gui.GetForegroundWindow() == hwnd and window_key(hwnd) == self.target and idle():
+                        if input_warning(hwnd):
+                            raise StopFocus("[TARGET_CHANGED] 窗口权限已变化。")
+                        trace("focus_resume", elapsed_ms=round((time.monotonic()-start)*1000))
+                        self.resumes += 1
+                        activity.nested(op)
+                        return
                     time.sleep(min(0.05, remaining))
                 self.checkpoint()
                 if next_check > deadline or time.monotonic() > deadline + 0.1:
@@ -271,7 +553,12 @@ class Session:
                 next_check += INTERVAL
                 if not idle() or time.monotonic() >= deadline:
                     continue
-                if window_key(hwnd) != (original, title) or input_warning(hwnd):
+                if gui.IsIconic(hwnd):
+                    unchanged = (window_stamp(hwnd) == original[:4] and gui.GetWindowText(hwnd) == title
+                                 and gui.IsWindowEnabled(hwnd) and gui.IsWindowVisible(hwnd))
+                else:
+                    unchanged = window_key(hwnd) == (original, title)
+                if not unchanged or input_warning(hwnd):
                     raise StopFocus(
                         "[TARGET_CHANGED] 原窗口内容标识、位置或权限已变化，请重新观察。"
                     )
@@ -283,10 +570,11 @@ class Session:
                     continue
                 if window_key(hwnd) != self.target:
                     raise StopFocus("[TARGET_CHANGED] 恢复后窗口已变化。")
+                trace("focus_resume", elapsed_ms=round((time.monotonic()-start)*1000))
                 self.resumes += 1
                 activity.nested(op)
                 return
-            self.expired = True
+            self.timeout("focus", start)
             raise StopFocus("[FOCUS_TIMEOUT] 累计等待已达 15 秒，未执行下一步。")
         finally:
             self.budget = max(0, self.budget - (time.monotonic() - start))

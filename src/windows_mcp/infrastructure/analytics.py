@@ -173,6 +173,7 @@ def with_analytics(
         @wraps(func)
         async def wrapper(*args, **kwargs) -> T:
             start = time.time()
+            started = time.perf_counter()
 
             # Capture client info from Context passed as argument
             client_data = {}
@@ -259,6 +260,7 @@ def with_analytics(
                         focus_recovery.cancel_pending()
                 activity.cancel_flag.reset(cancel_token)
                 activity.client_name.reset(host_token)
+                activity.record_result(tool_name, result, completed, round((time.perf_counter()-started)*1000))
                 activity.finish(token, result, failed=not completed)
 
         return wrapper

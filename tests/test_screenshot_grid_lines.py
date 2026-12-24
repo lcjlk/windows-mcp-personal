@@ -18,6 +18,7 @@ import re
 from unittest.mock import MagicMock
 
 import pytest
+from tests import window_fixture as wf
 from fastmcp import Client, FastMCP
 from PIL import Image
 
@@ -75,7 +76,7 @@ def test_screenshot_has_the_requested_grid(use_ui_tree, use_annotation):
     captured = white_image()
 
     state = make_desktop(captured).get_state(
-        use_ui_tree=use_ui_tree,
+        capture_target=wf.target(), use_ui_tree=use_ui_tree,
         use_vision=True,
         use_annotation=use_annotation,
         grid_lines=GRID_LINES,
@@ -89,7 +90,7 @@ def test_screenshot_has_the_requested_grid(use_ui_tree, use_annotation):
 @pytest.mark.parametrize("use_ui_tree", [False, True], ids=["screenshot", "snapshot"])
 def test_clean_screenshot_without_a_grid_stays_clean(use_ui_tree):
     state = make_desktop(white_image()).get_state(
-        use_ui_tree=use_ui_tree, use_vision=True, use_annotation=False
+        capture_target=wf.target(), use_ui_tree=use_ui_tree, use_vision=True, use_annotation=False
     )
 
     assert state.screenshot.getextrema() == ALL_WHITE
@@ -115,10 +116,15 @@ def server(monkeypatch) -> FastMCP:
 )
 async def test_tool_returns_the_image_with_the_grid(server, tool, arguments):
     width, height = GRID_LINES
+    with wf.bind():
+        return await _check_grid(server,tool,arguments,width,height)
+
+
+async def _check_grid(server,tool,arguments,width,height):
     async with Client(server) as client:
         result = await client.call_tool(
             tool,
-            {**arguments, "width_reference_line": width, "height_reference_line": height},
+            {**arguments, "window":"Demo", "width_reference_line": width, "height_reference_line": height},
             raise_on_error=False,
         )
 

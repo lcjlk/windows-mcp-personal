@@ -151,6 +151,9 @@ def capture_desktop_state(
     display: list[int] | None,
     region: list[int] | None,
     tool_name: str,
+    window: str | None = None,
+    visual_timeout: float = 0,
+    preserve_native: bool = False,
 ):
     profile_enabled = _snapshot_profile_enabled()
     profile_started_at = time.perf_counter()
@@ -162,6 +165,11 @@ def capture_desktop_state(
     if use_dom and not use_ui_tree:
         raise ValueError("use_dom=True requires use_ui_tree=True")
 
+    from windows_mcp.desktop import window_capture
+    target = window_capture.bind(window, region, display) if use_vision else None
+    if target and visual_timeout > 0:
+        from dataclasses import replace
+        target = replace(target, settle_seconds=visual_timeout)
     display_indices = Desktop.parse_display_selection(display)
 
     grid_lines = None
@@ -170,6 +178,7 @@ def capture_desktop_state(
 
     scale = _screenshot_scale()
     max_image_size = _max_image_size()
+    native = io.BytesIO() if target and preserve_native else None
     desktop_state = desktop.get_state(
         use_vision=use_vision,
         use_dom=use_dom,
@@ -184,6 +193,8 @@ def capture_desktop_state(
         # Labels number the elements a capture lists. Without the UI tree it lists none,
         # so the labels of the last Snapshot that did stay valid.
         update_labels=use_ui_tree,
+        **({"capture_target": target} if target else {}),
+        **({"native_png": native} if native is not None else {}),
     )
     _log_capped_scale(scale, desktop_state, max_image_size)
     if profile_enabled:
@@ -243,6 +254,7 @@ def capture_desktop_state(
         "active_desktop": active_desktop,
         "all_desktops": all_desktops,
         "screenshot_bytes": screenshot_bytes,
+        "native_png": native.getvalue() if native is not None else None,
         "use_ui_tree": use_ui_tree,
     }
 
@@ -328,7 +340,9 @@ def build_snapshot_response(
     if desktop_state.screenshot_region:
         metadata_text += f"Screenshot Region: {desktop_state.screenshot_region.xyxy_to_string()}\n"
         metadata_text += "Coordinate Space: Virtual desktop coordinates\n"
-        if include_ui_details and capture_result["use_ui_tree"]:
+        if include_ui_details and capture_result["use_ui_tree"] and desktop_state.screenshot_backend == "PrintWindow":
+            metadata_text += "UI Tree Scope: Specified application window only.\n"
+        elif include_ui_details and capture_result["use_ui_tree"]:
             metadata_text += (
                 "UI Tree Scope: Region-filtered. Windows and UI elements outside this region "
                 "are omitted. Omit region and display to inspect the full desktop.\n"

@@ -24,6 +24,8 @@ def build(directory):
     head = git("rev-parse", "HEAD").decode().strip()
     names = git("ls-tree", "-r", "--name-only", head, "--", "src/windows_mcp").decode().splitlines()
     paths = FIXED | {n for n in names if PurePosixPath(n).suffix in {".py", ".json"}}
+    if "src/windows_mcp/vision.py" in paths:
+        paths.update({"Setup-Vision.cmd", "custom/setup-vision.ps1", "COOPERATIVE.md"})
     if "src/windows_mcp/desktop/window_access.py" not in paths:
         raise RuntimeError("Expected the custom source tree")
     directory.mkdir(parents=True, exist_ok=False)
@@ -31,7 +33,7 @@ def build(directory):
     with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as out:
         for path in sorted(paths):
             data = git("show", f"{head}:{path}")
-            if path == "Install.cmd":
+            if path.endswith(".cmd"):
                 data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
             entry = zipfile.ZipInfo(f"{NAME}/{path}", date_time=(2026, 1, 1, 0, 0, 0))
             entry.create_system = 0

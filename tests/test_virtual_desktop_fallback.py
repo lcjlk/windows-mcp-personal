@@ -14,6 +14,7 @@ No COM object is created here: every manager is built around mocks.
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tests import window_fixture as wf
 from _ctypes import COMError
 from PIL import Image
 
@@ -131,7 +132,7 @@ def test_capture_reports_the_default_desktop_when_the_query_fails(
     vdm._thread_local.manager = build_manager()
 
     state = make_desktop().get_state(
-        use_ui_tree=use_ui_tree, use_vision=use_vision, use_annotation=False
+        use_ui_tree=use_ui_tree, use_vision=use_vision, use_annotation=False, capture_target=wf.target((0,0,80,60)) if use_vision else None
     )
 
     assert state.active_desktop == DEFAULT_DESKTOP
@@ -169,10 +170,10 @@ def test_next_capture_reads_the_desktops_again(use_ui_tree, use_vision):
     vdm._thread_local.manager = stale_manager()
     desktop = make_desktop()
 
-    first = desktop.get_state(use_ui_tree=use_ui_tree, use_vision=use_vision, use_annotation=False)
+    first = desktop.get_state(use_ui_tree=use_ui_tree, use_vision=use_vision, use_annotation=False, capture_target=wf.target((0,0,80,60)) if use_vision else None)
     with patch.object(vdm, "VirtualDesktopManager", return_value=working_manager()) as reconnect:
         second = desktop.get_state(
-            use_ui_tree=use_ui_tree, use_vision=use_vision, use_annotation=False
+            use_ui_tree=use_ui_tree, use_vision=use_vision, use_annotation=False, capture_target=wf.target((0,0,80,60)) if use_vision else None
         )
 
     assert first.active_desktop == DEFAULT_DESKTOP

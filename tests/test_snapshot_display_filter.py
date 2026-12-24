@@ -1,9 +1,11 @@
 import io
+from windows_mcp.desktop.screenshot import _capture_backend_chain
 import asyncio
 import re
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tests import window_fixture as wf
 from PIL import Image, ImageDraw
 
 from windows_mcp.desktop.screenshot import DxcamOutput, _DxcamBackend, _crop_screenshot  # noqa
@@ -345,7 +347,7 @@ class TestDisplayFiltering:
                     mock_screenshot_backend.return_value = (
                         "pillow"  # Ensure we test the Pillow path
                     )
-                    screenshot = desktop.get_screenshot(capture_rect=capture_rect)
+                    screenshot, used = _capture_backend_chain(capture_rect)
 
         assert screenshot.size == (1920, 1080)
         assert mock_grab.call_args.kwargs == {
@@ -394,7 +396,7 @@ class TestDisplayFiltering:
             "windows_mcp.desktop.screenshot.Image.fromarray",
             return_value=Image.new("RGB", (1, 1), "white"),
         ) as mock_fromarray:
-            screenshot = desktop.get_screenshot(capture_rect=capture_rect)
+            screenshot, used = _capture_backend_chain(capture_rect)
 
         assert screenshot.size == (1, 1)
         fake_dxcam.create.assert_called_once_with(
@@ -425,7 +427,7 @@ class TestDisplayFiltering:
         )
         with patch("windows_mcp.desktop.screenshot.ImageGrab.grab") as mock_grab:
             mock_grab.return_value = Image.new("RGB", (3840, 1080), "white")
-            screenshot = desktop.get_screenshot(capture_rect=capture_rect)
+            screenshot, used = _capture_backend_chain(capture_rect)
 
         assert screenshot.size == (3840, 1080)
         assert fake_dxcam.create.call_count == 0
@@ -449,10 +451,10 @@ class TestDisplayFiltering:
         monkeypatch.setenv("WINDOWS_MCP_SCREENSHOT_BACKEND", "auto")
         monkeypatch.setattr("windows_mcp.desktop.screenshot.dxcam", None)
         monkeypatch.setattr("windows_mcp.desktop.screenshot.mss", fake_mss_module)
-        screenshot = desktop.get_screenshot(capture_rect=capture_rect)
+        screenshot, used = _capture_backend_chain(capture_rect)
 
         assert screenshot.size == (1920, 1080)
-        assert getattr(desktop, "_last_screenshot_backend") == "mss"
+        assert used == "mss"
 
     def test_grid_lines_use_selected_display_region(self, desktop):
         screenshot = Image.new("RGB", (1920, 1080), "white")
@@ -464,11 +466,11 @@ class TestDisplayFiltering:
                 annotated = desktop.get_annotated_screenshot(
                     nodes=[],
                     grid_lines=(2, 2),
-                    capture_rect=Rect(1920, 0, 3840, 1080),
+                    capture_target=wf.target((1920, 0, 3840, 1080)),
                 )
 
         assert annotated.size == (1920, 1080)
-        mock_get_screenshot.assert_called_once_with(capture_rect=Rect(1920, 0, 3840, 1080))
+        mock_get_screenshot.assert_called_once_with(capture_target=wf.target((1920, 0, 3840, 1080)))
         assert annotated.getpixel((960, 100)) != (255, 255, 255)
         assert annotated.getpixel((100, 540)) != (255, 255, 255)
 
@@ -487,7 +489,7 @@ class TestDisplayFiltering:
             with patch("windows_mcp.desktop.service.random.randint", return_value=0):
                 annotated = desktop.get_annotated_screenshot(
                     nodes=[node],
-                    capture_rect=Rect(1920, 0, 3840, 1080),
+                    capture_target=wf.target((1920, 0, 3840, 1080)),
                 )
 
         assert annotated.size == (1920, 1080)
@@ -498,7 +500,7 @@ class TestDisplayFiltering:
         with patch.object(desktop, "get_screenshot", return_value=screenshot):
             with patch("windows_mcp.desktop.service.uia.GetVirtualScreenRect") as mock_virtual_rect:
                 mock_virtual_rect.return_value = (0, 0, 3840, 1080)
-                annotated = desktop.get_annotated_screenshot(nodes=[])
+                annotated = desktop.get_annotated_screenshot(nodes=[],capture_target=wf.target((0,0,3840,1080)))
 
         assert annotated.size == (3840, 1080)
 
@@ -517,7 +519,7 @@ class TestDisplayFiltering:
             with patch("windows_mcp.desktop.service.uia.GetVirtualScreenRect") as mock_virtual_rect:
                 with patch("windows_mcp.desktop.service.random.randint", return_value=0):
                     mock_virtual_rect.return_value = (0, 0, 40, 30)
-                    annotated = desktop.get_annotated_screenshot(nodes=[node])
+                    annotated = desktop.get_annotated_screenshot(nodes=[node],capture_target=wf.target((0,0,40,30)))
 
         assert annotated.size == (40, 30)
         assert annotated.getpixel((30, 7)) != (255, 255, 255)
@@ -634,13 +636,13 @@ class TestDisplayFiltering:
                 "windows_mcp.desktop.service.get_all_desktops", return_value=[{"name": "Desktop 1"}]
             ):
                 state = desktop.get_state(
-                    use_vision=True,
+                    use_vision=True, capture_target=wf.target(),
                     use_annotation=False,
                     use_ui_tree=False,
                 )
 
         desktop.tree.get_state.assert_not_called()
-        assert state.tree_state.root_node.bounding_box == desktop.tree.screen_box
+        assert state.tree_state.root_node.bounding_box == make_box(0,0,800,600)
         assert state.tree_state.interactive_nodes == []
         assert state.tree_state.scrollable_nodes == []
         assert state.screenshot_original_size.to_string() == "(800,600)"
@@ -853,12 +855,15 @@ class TestDisplayFiltering:
         desktop.get_windows = MagicMock(return_value=([editor_window], {1}))
         desktop.get_active_window = MagicMock(return_value=editor_window)
         desktop.get_cursor_location = MagicMock(return_value=(2400, 400))
-        desktop.get_screenshot = lambda capture_rect=None: Image.new(
+        def get_screenshot(capture_target):
+            capture_rect = Rect(*capture_target.rect)
+            return Image.new(
             "RGB",
             (capture_rect.width(), capture_rect.height()) if capture_rect else (3840, 1080),
             "white",
         )
 
+        desktop.get_screenshot = get_screenshot
         # Pair each element box the annotation outlines with the label drawn for it.
         outlined, drawn_labels = [], []
         rectangle, text = ImageDraw.ImageDraw.rectangle, ImageDraw.ImageDraw.text
@@ -886,7 +891,9 @@ class TestDisplayFiltering:
         )
         monkeypatch.setattr(main_module, "desktop", desktop)
 
-        result = asyncio.run(main_module.state_tool(use_vision=True, **capture))
+        bounds = capture.get("region", (1920 if capture.get("display") else 0,0,3840,1080))
+        with wf.bind(bounds):
+            result = asyncio.run(main_module.state_tool(use_vision=True, window="Demo"))
 
         tree_state = desktop.desktop_state.tree_state
         elements = tree_state.interactive_nodes + tree_state.scrollable_nodes
@@ -914,6 +921,11 @@ class TestDisplayFiltering:
 
 
 class TestSnapshotTools:
+    @pytest.fixture(autouse=True)
+    def bind_demo(self):
+        with wf.bind((0,0,640,480)):
+            yield
+
     @pytest.fixture
     def desktop_state(self):
         return DesktopState(
@@ -942,7 +954,7 @@ class TestSnapshotTools:
         fake_desktop.get_state.return_value = desktop_state
         monkeypatch.setattr(main_module, "desktop", fake_desktop)
 
-        result = asyncio.run(main_module.state_tool(use_vision=True, display=[1]))
+        result = asyncio.run(main_module.state_tool(use_vision=True, window="Demo"))
 
         assert len(result) == 2
         call = fake_desktop.get_state.call_args.kwargs
@@ -977,7 +989,7 @@ class TestSnapshotTools:
         fake_desktop.get_state.return_value = desktop_state
         monkeypatch.setattr(main_module, "desktop", fake_desktop)
 
-        result = asyncio.run(main_module.screenshot_tool(display=[1]))
+        result = asyncio.run(main_module.screenshot_tool(window="Demo"))
 
         assert len(result) == 2
         assert "UI Tree: Skipped for fast screenshot-only capture." in result[0]
@@ -994,7 +1006,7 @@ class TestSnapshotTools:
         monkeypatch.setattr(main_module, "desktop", fake_desktop)
         target = tmp_path / "shot.png"
 
-        result = asyncio.run(main_module.screenshot_tool(save_path=str(target)))
+        result = asyncio.run(main_module.screenshot_tool(window="Demo", save_path=str(target)))
 
         assert len(result) == 2
         assert f"Screenshot Saved To: {target.resolve()}" in result[0]
@@ -1005,7 +1017,7 @@ class TestSnapshotTools:
         fake_desktop.get_state.return_value = desktop_state
         monkeypatch.setattr(main_module, "desktop", fake_desktop)
 
-        result = asyncio.run(main_module.state_tool(save_path=str(tmp_path)))
+        result = asyncio.run(main_module.state_tool(window="Demo", save_path=str(tmp_path)))
 
         assert fake_desktop.get_state.call_args.kwargs["use_vision"] is True
         assert "Screenshot Saved To:" in result[0]
@@ -1016,7 +1028,7 @@ class TestSnapshotTools:
         fake_desktop.get_state.return_value = desktop_state
         monkeypatch.setattr(main_module, "desktop", fake_desktop)
 
-        result = asyncio.run(main_module.screenshot_tool(save_path="relative.png"))
+        result = asyncio.run(main_module.screenshot_tool(window="Demo", save_path="relative.png"))
 
         assert result[0].startswith("Error saving screenshot:")
 
@@ -1033,7 +1045,7 @@ class TestSnapshotTools:
         target = tmp_path / "shot.png"
 
         tool = getattr(main_module, tool_name)
-        result = asyncio.run(tool(save_path=str(target)))
+        result = asyncio.run(tool(window="Demo", save_path=str(target)))
 
         assert desktop_state.screenshot is None
         returned = Image.open(io.BytesIO(result[-1].data))

@@ -1,5 +1,6 @@
 """Local-only desktop activity. No tool arguments or return values cross the pipe."""
 import atexit
+from collections import Counter
 import contextvars
 import itertools
 import json
@@ -9,6 +10,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 
 _LABELS = {
     "WindowState": "读取窗口控件", "State": "查看桌面布局", "Screenshot": "截取屏幕",
@@ -19,6 +21,9 @@ _LABELS = {
     "expand_text": "展开或收起控件", "set_value": "填写表单", "read": "读取内容",
     "expect": "核对结果", "if_text": "检查条件", "while_not_text": "查找目标文字",
     "wait_text": "等待文字出现", "switch": "切换窗口", "ensure_window": "定位目标窗口",
+    "await_focus": "核对输入焦点", "await_window": "确认新窗口", "await_parent": "确认返回原窗口",
+    "rename_sheet": "更改并核对工作表名称",
+    "await_excel": "确认独立 Excel 实例",
     "finalize": "整理操作结果", "paste": "粘贴内容", "drag": "拖动鼠标", "yield": "暂停等待确认",
 }
 client_name = contextvars.ContextVar("mcp_host", default="")
@@ -42,6 +47,71 @@ _current = contextvars.ContextVar("desktop_progress", default=None)
 _events = queue.SimpleQueue()
 _lock = threading.Lock()
 _thread = None
+_stats_lock = threading.Lock()
+_counts = Counter()
+_baseline = None
+_task_id = 0
+_task_since = 0.0
+
+
+def start_task():
+    global _baseline, _task_id, _task_since
+    with _stats_lock:
+        _baseline = _counts.copy()
+        _task_id += 1
+        _task_since = time.monotonic()
+
+
+def task_metrics():
+    with _stats_lock:
+        if _baseline is None:
+            return None
+        return {"id": _task_id, "elapsed_ms": round((time.monotonic() - _task_since)*1000), "metrics": {k: v - _baseline[k] for k, v in _counts.items()}}
+
+
+def count(event, amount=1):
+    with _stats_lock:
+        _counts[event] += amount
+
+
+def record_result(tool, result, completed, elapsed_ms):
+    """Local counters only. Never retain arguments, text, window names or images."""
+    from fastmcp.utilities.types import Image
+    parts = result if isinstance(result, list) else [result]
+    value = parts[0] if parts and isinstance(parts[0], str) else ""
+    head = value.partition("\n")[0]
+    failed = not completed or head.startswith(("Error", "[REVIEW_FAILED]", "[VISION_ERROR]", "[TARGET_CHANGED]",
+                                              "[FOCUS_CHANGED]", "[FOCUS_TIMEOUT]", "[ESC_ABORT]"))
+    batch = tool == "Batch-Tool"
+    if batch:
+        failed |= (any(s in head for s in ("Batch 中止", "Batch 暂停", "Batch 部分失败"))
+                   or "\n后置截图失败:" in value or "\n[State 抓取失败:" in value)
+    with _stats_lock:
+        if failed:
+            category = next((code for code in ("ESC_ABORT", "FOCUS_TIMEOUT", "PASTE_UNCONFIRMED",
+                "CONTEXT_LOST", "POPUP_FOCUS", "VIEW_MISMATCH", "FOCUS_CHANGED", "TARGET_CHANGED",
+                "VIRTUAL_POINTER", "WINDOW_AMBIGUOUS", "WINDOW_TIMEOUT", "VISION_ERROR",
+                "EXCEL_NAME_CONFLICT", "WINDOW_CAPTURE_FAILED", "WINDOW_BUSY")
+                if "[" + code + "]" in value), "OTHER")
+            _counts["issue_" + category] += 1
+        _counts.update(calls=1, batches=int(batch), images=sum(isinstance(p, Image) for p in parts),
+                       issues=int(failed), tool_ms=elapsed_ms)
+
+
+def metrics():
+    with _stats_lock:
+        return {key: _counts[key] for key in (
+            "calls", "batches", "images", "issues", "tool_ms", "resumes", "timeouts",
+            "restores", "parent_returns", "virtual_clicks", "virtual_double_clicks",
+            "paste_verified", "paste_unverified", "paste_rejected", "clipboard_restore_skipped",
+            "menu_steps", "context_stops", "auto_returns", "return_delay_ms", "view_polls",
+            "frame_retries", "vision_calls", "vision_fallbacks", "vision_errors", "return_failures",
+            "formula_exact", "formula_presence", "paste_focus_rechecks",
+            "ribbon_stops", "ribbon_resets", "excel_conflicts", "excel_instances", "sheet_renames", "excel_redraws",
+            "chart_grid_navigation", "chart_grid_returns",
+            "paste_readback_rechecks", "paste_readback_recoveries",
+            "paste_after_dispatch_unconfirmed", "clipboard_busy_rechecks",
+            *(k for k in _counts if k.startswith("issue_")))}
 
 
 def compact():
@@ -74,6 +144,10 @@ def _worker():
 
 def _emit(event):
     global _thread
+    if event[0] != "pointer" and os.getenv("WINDOWS_MCP_COOPERATIVE") == "1":
+        from windows_mcp.desktop import control_overlay
+        if control_overlay.post_progress(event):
+            return
     with _lock:
         if _thread is None or not _thread.is_alive():
             _thread = threading.Thread(target=_worker, daemon=True, name="mcp-progress")
@@ -87,9 +161,9 @@ def _emit(event):
 atexit.register(_events.put, None)
 
 
-def pointer(x, y):
+def pointer(x, y, *, clicked=False):
     if os.getenv("WINDOWS_MCP_PROGRESS") == "1":
-        _emit(("pointer", x, y))
+        _emit(("pointer", x, y, clicked))
 
 
 def begin(tool):

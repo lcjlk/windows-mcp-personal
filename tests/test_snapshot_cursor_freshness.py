@@ -3,12 +3,13 @@
 from unittest.mock import MagicMock
 
 import pytest
+from tests import window_fixture as wf
 from PIL import Image
 
 from windows_mcp.desktop import service
 from windows_mcp.desktop.service import Desktop
 from windows_mcp.tree.views import BoundingBox, TreeState
-from windows_mcp.uia import Rect
+
 
 
 @pytest.mark.parametrize(
@@ -61,11 +62,13 @@ def test_cursor_is_sampled_after_desktop_and_tree_collection(
     desktop.get_screenshot = MagicMock(return_value=screenshot)
     desktop.get_annotated_screenshot = MagicMock(return_value=screenshot)
 
+    target = wf.target(region or (0,0,200,200))
     state = desktop.get_state(
         use_ui_tree=use_ui_tree,
         use_vision=use_vision,
         use_annotation=use_annotation,
-        region=region,
+        region=None if use_vision else region,
+        capture_target=target if use_vision else None,
     )
 
     assert state.cursor_position == expected
@@ -73,7 +76,7 @@ def test_cursor_is_sampled_after_desktop_and_tree_collection(
     if use_vision and use_annotation:
         desktop.get_annotated_screenshot.assert_called_once_with(
             nodes=[],
-            cursor_pos=expected,
+            cursor_pos=None,
             grid_lines=None,
-            capture_rect=Rect(*region) if region else None,
+            capture_target=target,
         )

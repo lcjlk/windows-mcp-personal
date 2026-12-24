@@ -46,6 +46,47 @@ def world(monkeypatch):
     return w
 
 
+def test_shared_click_waits_then_resumes_in_same_window(world):
+    world.now = 10
+    world.fg = 7
+    world.s.owner.shared_input_at = world.now
+    world.s.owner._pressed = set()
+    world.s.owner._mouse_down = set()
+    world.s.before(7, "click")
+    assert 13 <= world.now < 13.1
+    assert 11.9 < world.s.budget <= 12
+    assert world.s.resumes == 1 and not world.attempts
+    world.s.before(7, "wait")
+    assert world.s.resumes == 1
+
+
+def test_shared_input_and_focus_loss_spend_one_budget(world):
+    world.now = 10
+    world.fg = 7
+    world.s.owner.shared_input_at = world.now
+    world.s.owner._pressed = set()
+    world.s.owner._mouse_down = set()
+    world.s.before(7, "wait")
+    world.fg = 8
+    world.busy_until = 100
+    with pytest.raises(focus.StopFocus, match="FOCUS_TIMEOUT"):
+        world.s.before(7, "click")
+    assert world.now == pytest.approx(25)
+    assert world.s.expired
+
+
+def test_shared_held_button_times_out(world):
+    world.now = 1
+    world.fg = 7
+    world.s.owner.shared_input_at = world.now
+    world.s.owner._pressed = set()
+    world.s.owner._mouse_down = {1}
+    with pytest.raises(focus.StopFocus, match="FOCUS_TIMEOUT"):
+        world.s.before(7, "type")
+    assert world.now == pytest.approx(16)
+    assert not world.attempts
+
+
 def test_recover_then_return_once(world):
     world.busy_until = 5
     world.s.before(7, "click")
@@ -183,7 +224,6 @@ def test_fallback_deadline_and_cancellation(world, monkeypatch, case):
     cancel = Mock()
     cancel.is_set.side_effect = lambda: case == "cancel" and world.now >= 2
     monkeypatch.setattr(focus, "_pending", stop)
-    monkeypatch.setattr(focus, "_last_read", 0)
     monkeypatch.setattr(focus, "_readers", 0)
     monkeypatch.setattr(focus.gui, "IsWindow", lambda h: True)
     monkeypatch.setattr(focus.ctypes.windll.user32, "GetAsyncKeyState",
@@ -206,7 +246,7 @@ def test_fallback_deadline_and_cancellation(world, monkeypatch, case):
 
     stop.wait.side_effect = wait
     focus._wait_for_client(world.client, stop, None, world.s.target, 8, cancel)
-    times = {"idle": 8, "observe": 18, "busy": 12}
+    times = {"idle": 8, "observe": 10, "busy": 12}
     assert world.attempts == ([(times[case], 11)] if case in times else [])
     assert focus._pending is None
 

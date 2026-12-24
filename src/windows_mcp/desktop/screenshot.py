@@ -551,7 +551,15 @@ def _is_usable_capture(image: Image.Image | None) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def capture(
+def capture(capture_rect=None, backend=None, *, window=None):
+    """Legacy entry point follows the same mandatory whole-window policy."""
+    from windows_mcp.desktop import window_capture
+    target = window_capture.bind(window, region=capture_rect)
+    return window_capture.capture(target), "PrintWindow"
+
+
+# Legacy backend implementation, isolated from the MCP and public capture paths.
+def _capture_backend_chain(
     capture_rect: uia.Rect | None,
     backend: str | None = None,
 ) -> tuple[Image.Image, str]:

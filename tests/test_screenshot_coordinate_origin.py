@@ -17,6 +17,7 @@ import re
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tests import window_fixture as wf
 from PIL import Image, ImageDraw
 
 from windows_mcp.desktop.service import Desktop
@@ -50,7 +51,8 @@ def _screenshot(
     x, y = button[0] - left, button[1] - top
     ImageDraw.Draw(virtual_screen).rectangle([x - 5, y - 5, x + 5, y + 5], fill=(255, 0, 0))
 
-    def get_screenshot(capture_rect: Rect | None = None) -> Image.Image:
+    def get_screenshot(capture_target) -> Image.Image:
+        capture_rect = Rect(*capture_target.rect)
         if capture_rect is None:
             return virtual_screen.copy()
         return virtual_screen.crop(
@@ -82,6 +84,7 @@ def _screenshot(
     desktop.get_screenshot = get_screenshot
 
     with (
+        wf.bind(wf.geometry(monitors, display, region, (left,top,right,bottom))),
         patch(
             "windows_mcp.desktop.service.uia.GetVirtualScreenRect",
             return_value=(left, top, right - left, bottom - top),
@@ -104,8 +107,9 @@ def _screenshot(
             use_ui_tree=False,
             width_reference_line=None,
             height_reference_line=None,
-            display=display,
-            region=region,
+            display=None,
+            region=None,
+            window="Demo",
             tool_name="Screenshot tool",
         )
     text, image = build_snapshot_response(capture, include_ui_details=False)

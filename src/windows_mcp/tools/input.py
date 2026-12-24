@@ -452,7 +452,20 @@ def register(
     def wait_tool(
         duration: Annotated[float, Field(ge=0, allow_inf_nan=False)], ctx: Context = None
     ) -> str:
-        time.sleep(duration)
+        from windows_mcp.desktop.control import get_controller, physical_escape_serial, escape_since
+        from windows_mcp.infrastructure import activity
+        serial = physical_escape_serial()
+        if serial is None:
+            time.sleep(duration)
+        else:
+            deadline = time.monotonic() + duration
+            while (remaining := deadline - time.monotonic()) > 0:
+                if escape_since(serial):
+                    return "[ESC_ABORT] 用户急停。"
+                if activity.cancelled():
+                    return "[CANCELLED] 等待已取消。"
+                get_controller().checkpoint_current()
+                time.sleep(min(.025, remaining))
         seconds = str(duration).removesuffix(".0")
         return f"Waited for {seconds} seconds."
 
@@ -496,14 +509,24 @@ def register(
         attempts = 0
         last_detail = "condition was not evaluated"
 
+        from windows_mcp.desktop import focus_recovery
+        from windows_mcp.desktop.control import get_controller, physical_escape_serial, escape_since
+        from windows_mcp.infrastructure import activity
+        serial = physical_escape_serial()
         while True:
+            if serial is not None and escape_since(serial):
+                return "[ESC_ABORT] 用户急停。"
+            if activity.cancelled():
+                return "[CANCELLED] 等待已取消。"
+            get_controller().checkpoint_current()
             attempts += 1
-            desktop_state = desktop.get_state(
-                use_vision=False,
-                use_dom=use_dom_bool,
-                use_ui_tree=True,
-                use_annotation=False,
-            )
+            with focus_recovery.observing():
+                desktop_state = desktop.get_state(
+                    use_vision=False,
+                    use_dom=use_dom_bool,
+                    use_ui_tree=True,
+                    use_annotation=False,
+                )
             matched, last_detail = _matches_wait_condition(
                 desktop_state=desktop_state,
                 condition=normalized,
@@ -530,4 +553,13 @@ def register(
                     f"Timed out after {timeout:.2f}s waiting for '{normalized}': "
                     f"{last_detail}{failed_suffix}."
                 )
-            time.sleep(min(interval, remaining))
+            pause = min(interval, remaining)
+            if serial is None:
+                time.sleep(pause)
+            else:
+                until = time.monotonic() + pause
+                while (rest := until - time.monotonic()) > 0:
+                    if activity.cancelled() or escape_since(serial):
+                        break
+                    get_controller().checkpoint_current()
+                    time.sleep(min(.025, rest))

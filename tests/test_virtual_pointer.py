@@ -17,7 +17,7 @@ def isolated(monkeypatch):
     monkeypatch.setenv("WINDOWS_MCP_POINTER", "virtual")
     monkeypatch.setattr(vp, "_position", None)
     monkeypatch.setattr(vp, "_window", lambda p: 42)
-    monkeypatch.setattr(vp.activity, "pointer", lambda *args: None)
+    monkeypatch.setattr(vp.activity, "pointer", lambda *args, **kwargs: None)
 
 
 def test_default_export_mode_guard(monkeypatch):
@@ -37,7 +37,7 @@ def test_default_export_mode_guard(monkeypatch):
     assert not vp.enabled()
 
 
-@pytest.mark.parametrize("button,count", [("left", 0), ("left", 2), ("right", 1), ("middle", 1)])
+@pytest.mark.parametrize("button,count", [("left", 0), ("left", 3), ("right", 1), ("middle", 1)])
 def test_unsupported_click(button, count):
     with pytest.raises(vp.Unavailable):
         vp.click((10, 20), button, count)
@@ -123,3 +123,16 @@ def test_batch_coord_paste_uses_direct_field_only(monkeypatch):
     )
     desktop.type.assert_called_once_with(loc=(20, 30), text="demo", clear=True, press_enter=False)
     desktop.shortcut.assert_not_called()
+
+
+def test_item_open_once_and_reject_button(monkeypatch):
+    invoke = Mock(return_value=True)
+    ctrl = SimpleNamespace(IsEnabled=True, IsOffscreen=False, Name="item",
+        ControlTypeName="ListItemControl", GetRuntimeId=lambda: [5, 1],
+        GetInvokePattern=lambda: SimpleNamespace(Invoke=invoke))
+    monkeypatch.setattr(vp.uia, "ControlFromPoint", lambda *args: ctrl)
+    assert vp.click((10, 20), "left", 2) == "DoubleClick(Invoke)"
+    ctrl.ControlTypeName = "ButtonControl"
+    with pytest.raises(vp.Unavailable):
+        vp.click((10, 20), "left", 2)
+    invoke.assert_called_once_with(waitTime=0)

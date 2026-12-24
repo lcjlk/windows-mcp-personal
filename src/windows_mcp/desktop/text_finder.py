@@ -25,7 +25,7 @@ import time
 import unicodedata
 from typing import Any
 
-from PIL import ImageGrab
+from windows_mcp.desktop import window_capture
 
 from windows_mcp import uia
 from windows_mcp.desktop import virtual_pointer as vp
@@ -47,13 +47,16 @@ class EscapeGuard:
         self._user32 = ctypes.windll.user32
         self._ignore_until = 0.0
         self._aborted = False
+        self._esc_serial = None
 
     def reset(self) -> bool:
         """在 Batch 开始时调用：清掉历史状态与粘性取消；若此刻正按住 Esc 则返回 True。"""
         self._ignore_until = 0.0
         self._aborted = False
-        state = self._user32.GetAsyncKeyState(_VK_ESCAPE)
-        if state & 0x8000:
+        from windows_mcp.desktop.control import physical_escape_serial, get_controller
+        self._esc_serial = physical_escape_serial()
+        if (27 in get_controller()._pressed if self._esc_serial is not None
+                else self._user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8000):
             self._aborted = True
             return True
         return False
@@ -81,6 +84,10 @@ class EscapeGuard:
         if operation_queue.aborted():
             self._aborted = True
             return True
+        from windows_mcp.desktop.control import physical_escape_serial, escape_since
+        if physical_escape_serial() is not None:
+            self._aborted = escape_since(self._esc_serial)
+            return self._aborted
         if time.monotonic() < self._ignore_until:
             # 屏蔽窗内仍消耗掉低位标志，防止窗结束后误报
             self._user32.GetAsyncKeyState(_VK_ESCAPE)
@@ -682,6 +689,7 @@ def _virtual_invoke(item, total):
             vp.verified_hit(point, click_target(item))
             if not getattr(pattern, method)(waitTime=0):
                 raise vp.Unavailable("操作未确认，勿重试")
+            vp.confirmed(point)
             return dict(ok=True, name=item["text"], x=point[0], y=point[1], rect=item["rect"],
                         source="uia_" + method.lower(), control_type=item["control_type"], total_hits=total)
         if ctrl.ControlTypeName not in ("TextControl", "ImageControl"):
@@ -735,16 +743,13 @@ def uia_action_by_point(
 def _find_in_ocr(
     query: str,
     *,
+    hwnd: int,
     region: list[int] | None = None,
     exact: bool = False,
 ) -> list[dict[str, Any]]:
-    if region is not None:
-        bbox = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
-        img = ImageGrab.grab(bbox=bbox)
-        ox, oy = bbox[0], bbox[1]
-    else:
-        img = ImageGrab.grab()
-        ox, oy = 0, 0
+    target = window_capture.inspect_window(hwnd)
+    img = window_capture.capture(target)
+    ox, oy = target.rect[:2]
     lines = _ocr_worker.recognize_image(img)
     return _match_ocr_lines(lines, query, offset_x=ox, offset_y=oy, exact=exact)
 
@@ -765,21 +770,21 @@ def find_all_text(
     hits: list[dict[str, Any]] = []
     if m in ("auto", "uia"):
         hits = _find_in_uia(query, hwnd=hwnd, region=region, exact=exact)
-    if not hits and m in ("auto", "ocr"):
-        hits = _find_in_ocr(query, region=region, exact=exact)
+    if not hits and m in ("auto", "ocr") and hwnd:
+        hits = _find_in_ocr(query, hwnd=hwnd, region=region, exact=exact)
+        if region:
+            hits = [h for h in hits if region[0] <= h["x"] < region[2] and region[1] <= h["y"] < region[3]]
+    elif m == "ocr" and not hwnd:
+        raise ValueError("[WINDOW_REQUIRED] OCR 需要指定软件窗口。")
     return hits
 
 
-def find_ocr_lines(region: list[int] | None = None) -> list[dict[str, Any]]:
-    """直接获取指定区域（或全屏）的 OCR 行文本与包围盒列表，供 read 原语复用。"""
+def find_ocr_lines(*, hwnd: int, region: list[int] | None = None) -> list[dict[str, Any]]:
+    """仅对指定完整窗口识别文字。"""
     escape_guard.check()
-    if region is not None:
-        bbox = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
-        img = ImageGrab.grab(bbox=bbox)
-        ox, oy = bbox[0], bbox[1]
-    else:
-        img = ImageGrab.grab()
-        ox, oy = 0, 0
+    target = window_capture.inspect_window(hwnd)
+    img = window_capture.capture(target)
+    ox, oy = target.rect[:2]
     lines = _ocr_worker.recognize_image(img)
     out: list[dict[str, Any]] = []
     for ln in lines:
@@ -802,6 +807,8 @@ def find_ocr_lines(region: list[int] | None = None) -> list[dict[str, Any]]:
         y1 = min(int(w["y"]) for w in words)
         x2 = max(int(w["x"]) + int(w["w"]) for w in words)
         y2 = max(int(w["y"]) + int(w["h"]) for w in words)
+        if region and not (region[0] <= ox+(x1+x2)//2 < region[2] and region[1] <= oy+(y1+y2)//2 < region[3]):
+            continue
         out.append({"text": "".join(parts), "rect": [ox + x1, oy + y1, ox + x2, oy + y2], "y": oy + (y1 + y2) // 2})
     out.sort(key=lambda item: (item["y"], item["rect"][0]))
     return out

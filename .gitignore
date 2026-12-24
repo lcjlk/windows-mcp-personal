@@ -181,3 +181,10 @@ experiment
 /local-standard/
 /Windows-MCP-Custom.zip
 /SHA256SUMS.txt
+vision.toml
+vision.toml.*
+
+# Local desktop regression evidence
+/Windows-MCP-r*-验收.md
+/cooperative-preview.png
+/pointer-proof.png

@@ -14,7 +14,7 @@ def local(monkeypatch):
     monkeypatch.setenv("WINDOWS_MCP_POINTER", "virtual")
     monkeypatch.setattr(vp, "_position", None)
     monkeypatch.setattr(vp, "_window", lambda point: 42)
-    monkeypatch.setattr(vp.activity, "pointer", lambda *args: None)
+    monkeypatch.setattr(vp.activity, "pointer", lambda *args, **kwargs: None)
     monkeypatch.setattr(vp.win32gui, "GetForegroundWindow", lambda: 42)
     monkeypatch.setattr(finder.escape_guard, "check", lambda: None)
     monkeypatch.setattr(state, "_CACHE", OrderedDict())

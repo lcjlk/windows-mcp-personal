@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import queue
 import threading
 import time
@@ -54,7 +55,7 @@ class ControlBlocked(RuntimeError):
     def __init__(self, code: str, status: dict):
         self.code = code
         self.status = status
-        super().__init__(f"{code}: {status['state']}")
+        super().__init__(f"{code}: {status['state']}" + (f" ({status['reason']})" if status.get("reason") else ""))
 
 
 class ControlCoordinator:
@@ -80,8 +81,13 @@ class ControlCoordinator:
         self._generation = 0
         self._active_calls = 0
         self._active_call_since: float | None = None
+        self._lease_progress: float | None = None
+        self.lease_expirations = 0
         self._last_user = 0.0
         self._last_physical_event = 0.0  # Written before hook events enter the queue.
+        self.shared_input_at = 0.0
+        self.shared_input_kind = ""
+        self.esc_serial = 0
         self._last_point: tuple[int, int] | None = None  # Cursor baseline for activity.
         self._last_move = 0.0
         self._motion_since = 0.0
@@ -149,8 +155,11 @@ class ControlCoordinator:
             if (
                 self._stop.is_set()
                 or self._last_physical_event != self._visual_event_stamp
-                or self._pressed
-                or self._mouse_down
+                # Cooperative hooks pass input through. A held button during
+                # capture must not permanently disarm an otherwise valid lease.
+                or ((self._pressed or self._mouse_down) and not (
+                    os.getenv("WINDOWS_MCP_COOPERATIVE") == "1" and self.shared_input_at
+                ))
                 or self._fast_takeover
                 or self._fast_pending
                 or self._emergency
@@ -306,9 +315,10 @@ class ControlCoordinator:
             and self._active_calls > 0
             and self._active_call_since is not None
             and self.call_lease_timeout_seconds > 0
-            and now - self._active_call_since >= self.call_lease_timeout_seconds
+            and now - (self._lease_progress or self._active_call_since) >= self.call_lease_timeout_seconds
         ):
             # Time-bound the input suppression lease when an in-flight call stalls.
+            self.lease_expirations += 1
             return self._set_locked("ready")
         # Otherwise AI control ends on release(), a user takeover, or shutdown.
         return False
@@ -360,13 +370,25 @@ class ControlCoordinator:
         if changed:
             self._notify(result)
 
+    def _await_rotation(self):
+        # Never replay a step. Allow a normal hook swap to finish before the
+        # locked lease check. Faults, Esc and stalled rotations still fail closed.
+        if self._rotating:
+            until = time.monotonic() + .1
+            while (self._rotating and not self._fast_takeover and not self._emergency
+                   and not self._stop.is_set() and time.monotonic() < until):
+                time.sleep(.001)
+
     def begin_call(self, name: str) -> int:
+        self._await_rotation()
         if self._emergency:
             self._mark_unavailable()
         now = time.monotonic()
         with self._lock:
             changed = self._set_locked("unavailable") if self._emergency else self._tick_locked(now)
-            if self._pressed or self._mouse_down:
+            if (self._pressed or self._mouse_down) and not (
+                self._state == "ai" and self.shared_input_at and name in ("Batch", "Batch-Tool")
+            ):
                 raise ControlBlocked("PHYSICAL_INPUT_HELD", self._snapshot_locked(now))
             if (
                 self._stop.is_set()
@@ -396,6 +418,7 @@ class ControlCoordinator:
             self._active_calls += 1
             if self._active_call_since is None:
                 self._active_call_since = now
+                self._lease_progress = now
             token = self._generation
             result = self._snapshot_locked(now)
         if changed:
@@ -407,22 +430,37 @@ class ControlCoordinator:
         return token
 
     def checkpoint(self, token: int) -> None:
+        self._await_rotation()
         with self._lock:
             request_closed = current_request_closed.get()
-            if (
-                (request_closed is not None and request_closed.is_set())
-                or self._stop.is_set()
-                or self._state != "ai"
-                or self._generation != token
-                or self._fast_takeover
-                or self._fast_pending
-                or self._rotating
-                or self._emergency
-                or not self._suppress
-            ):
+            reason = (
+                "request_closed" if request_closed is not None and request_closed.is_set() else
+                "shutdown" if self._stop.is_set() else
+                "takeover" if self._fast_takeover else
+                "pending" if self._fast_pending else
+                "emergency" if self._emergency else
+                "ownership" if self._state != "ai" else
+                "generation_changed" if self._generation != token else
+                "hook_rotation" if self._rotating else
+                "indicator_disarmed" if not self._suppress else None
+            )
+            if reason:
                 status = self._snapshot_locked(time.monotonic())
-                status["executed_steps"] = get_step_count()
+                status.update(executed_steps=get_step_count(), reason=reason)
                 raise ControlBlocked("CONTROL_PREEMPTED", status)
+            # Only a live, validated request can renew the stall watchdog.
+            # No timer, status read or abandoned worker can keep it alive.
+            if (self._active_calls and request_closed is not None
+                    and os.getenv("WINDOWS_MCP_COOPERATIVE") == "1"):
+                now = time.monotonic()
+                # A callback that returns after a stall cannot revive a lease
+                # between two watchdog ticks.
+                if (self.call_lease_timeout_seconds > 0 and self._lease_progress is not None
+                        and now - self._lease_progress >= self.call_lease_timeout_seconds):
+                    status = self._snapshot_locked(now)
+                    status.update(executed_steps=get_step_count(), reason="lease_stalled")
+                    raise ControlBlocked("CONTROL_PREEMPTED", status)
+                self._lease_progress = now
 
     def checkpoint_current(self) -> None:
         """Validate each desktop input step inside a guarded MCP call."""
@@ -456,6 +494,7 @@ class ControlCoordinator:
             self._active_calls = max(0, self._active_calls - 1)
             if self._active_calls == 0:
                 self._active_call_since = None
+                self._lease_progress = None
 
     def release(self) -> dict:
         """End AI control at the agent's request; a running call stops at its next checkpoint."""
@@ -669,7 +708,8 @@ class ControlCoordinator:
                     kind in ("key", "point", "raw")
                     and self._last_physical_event >= self._input_floor
                 )
-                if user_input and self._state == "ai" and not self._visual_armed:
+                if (user_input and self._state == "ai" and not self._visual_armed
+                        and os.getenv("WINDOWS_MCP_COOPERATIVE") != "1"):
                     # Physical input was delivered while the indicator was not armed.
                     self._last_user = now
                     changed = self._set_locked("user") or changed
@@ -682,7 +722,7 @@ class ControlCoordinator:
                 elif user_input and self._state in ("ready", "user"):
                     self._last_user = now
                     changed = self._set_locked("user") or changed
-                elif kind == "raw" and self._state == "ai":
+                elif kind == "raw" and self._state == "ai" and os.getenv("WINDOWS_MCP_COOPERATIVE") != "1":
                     device, dx, dy = event[1:4]
                     stamp = event[4] if len(event) > 4 else now
                     if (dx or dy) and stamp >= max(self._motion_since, self._input_floor):
@@ -729,3 +769,16 @@ _controller = ControlCoordinator()
 
 def get_controller() -> ControlCoordinator:
     return _controller
+
+def physical_escape_serial():
+    """Use the injected-event-filtering hook when active, else the legacy poll."""
+    if os.getenv("WINDOWS_MCP_COOPERATIVE") == "1" and _controller.enabled and _controller._key_hook:
+        return _controller.esc_serial
+    return None
+
+
+def escape_since(serial, mask=0x8001):
+    now = physical_escape_serial()
+    if now is None:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(27) & mask)
+    return (serial is not None and serial != now) or 27 in _controller._pressed

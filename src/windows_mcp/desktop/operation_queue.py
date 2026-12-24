@@ -60,18 +60,22 @@ def _client():
     from windows_mcp.desktop.ai_client import family
 
     tag = family(os.getenv("WINDOWS_MCP_CLIENT", "")) or family(activity.client_name.get())
-    if not tag:
-        import psutil
-        from windows_mcp.desktop.ai_client import _DESKTOP
-
-        try:
-            for parent in psutil.Process().parents():
-                tag = _DESKTOP.get(parent.name().lower())
-                if tag:
-                    break
-        except psutil.Error:
-            pass
+    tag = tag or _parent_client()
     return CLIENTS.index(tag) if tag in CLIENTS else 0
+
+
+@cache
+def _parent_client():
+    """The process parent is fixed. Do not rescan it on every FIFO reservation."""
+    import psutil
+    from windows_mcp.desktop.ai_client import _DESKTOP
+    try:
+        for parent in psutil.Process().parents():
+            if tag := _DESKTOP.get(parent.name().lower()):
+                return tag
+    except psutil.Error:
+        pass
+    return ""
 
 
 class Queue:
@@ -81,8 +85,8 @@ class Queue:
         self.data = mmap.mmap(-1, _HEADER.size + _LIMIT * _ROW.size, tagname=name + ".data")
 
     @contextmanager
-    def locked(self):
-        state = event.WaitForSingleObject(self.gate, 1500)
+    def locked(self, timeout_ms=1500):
+        state = event.WaitForSingleObject(self.gate, timeout_ms)
         if state not in (event.WAIT_OBJECT_0, event.WAIT_ABANDONED):
             raise QueueError("[QUEUE_BUSY] Desktop queue unavailable. No input sent.")
         try:
@@ -112,10 +116,10 @@ class Queue:
                 live.append((order, slot, pid, client))
         return sorted(live)
 
-    def status(self, pid=None):
+    def status(self, pid=None, *, timeout_ms=1500):
         if pid is None:
             pid = os.getpid()
-        with self.locked():
+        with self.locked(timeout_ms):
             live = self._live()
             _, _, owner = _HEADER.unpack_from(self.data)
         active = bool(live) and live[0][0] == owner
@@ -155,13 +159,17 @@ class Queue:
     @contextmanager
     def turn(self, *, timeout=45, expected=None, target=None):
         deadline = time.monotonic() + timeout
+        from windows_mcp.desktop.control import physical_escape_serial, escape_since, get_controller
+        serial = physical_escape_serial()
         order, handle, queued = self._register(expected)
         try:
             original = target() if queued and target else None
             while True:
+                if queued:
+                    get_controller().checkpoint_current()
                 if activity.cancelled():
                     raise QueueError("[CANCELLED] No input sent.")
-                if win32api.GetAsyncKeyState(27) & 0x8000:
+                if (escape_since(serial) if serial is not None else win32api.GetAsyncKeyState(27) & 0x8000):
                     self.abort_waiters()
                 with self.locked():
                     last, aborted, _ = _HEADER.unpack_from(self.data)
@@ -240,6 +248,11 @@ def run(tool, func, *args, **kwargs):
         timeout = 45
     with shared().turn(timeout=timeout, target=lambda: _target(tool, kwargs)):
         focus.cancel_pending()
+        if ((tool == "Shortcut-Tool" or (tool == "Batch-Tool" and not kwargs.get("window")
+                                        and not kwargs.get("expect_window")))
+                and virtual_pointer.enabled() and focus.returned_to_host()):
+            activity.count("context_stops")
+            return "[FOCUS_CHANGED] 已自动返回客户端，请用 Batch(window=原目标句柄) 重新绑定。"
         client = target = None
         if (tool in focus.STANDALONE and virtual_pointer.enabled() and focus.return_after()
                 and os.getenv("WINDOWS_MCP_CLIENT", "auto").lower() != "off"):
@@ -250,6 +263,27 @@ def run(tool, func, *args, **kwargs):
         result = None
         completed = False
         try:
+            if tool in focus.STANDALONE and os.getenv("WINDOWS_MCP_COOPERATIVE") == "1":
+                from windows_mcp.desktop.control import get_controller
+                from windows_mcp.desktop.text_finder import escape_guard
+                owner = get_controller()
+                if (owner.enabled and owner.shared_input_at and
+                        (time.monotonic() - owner.shared_input_at < focus.INTERVAL
+                         or owner._pressed or owner._mouse_down)):
+                    initial = target or _target(tool, kwargs)
+                    pause = focus.Session(owner, escape_guard, False)
+                    try:
+                        pause.wait_shared(tool)
+                    except focus.StopFocus as exc:
+                        return str(exc)
+                    if not initial or initial != _target(tool, kwargs):
+                        return "[FOCUS_CHANGED] 等待期间窗口变化，未执行输入。"
+                    if (tool == "Shortcut-Tool" and pause.resumes
+                            and focus.unsafe_continuation(str(kwargs.get("shortcut", args[0] if args else "")))):
+                        activity.count("context_stops")
+                        return "[FOCUS_CHANGED] 暂停后快捷键上下文不确定，请重新读取窗口。"
+                if target and target != _target(tool, kwargs):
+                    return "[FOCUS_CHANGED] 目标已变化，请用 Batch 重新绑定。"
             result = func(*args, **kwargs)
             if isinstance(result, str) and result.startswith("[ESC_ABORT]"):
                 shared().abort_waiters()

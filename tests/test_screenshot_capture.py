@@ -1,6 +1,6 @@
 """Unit tests for the screenshot capture module.
 
-Tests the ``capture()`` public API and each backend class directly,
+Tests the isolated legacy backend chain and each backend class directly,
 without going through ``Desktop.get_screenshot``.
 """
 
@@ -18,7 +18,7 @@ from windows_mcp.desktop.screenshot import (
     _PillowBackend,
     _ScreenshotBackend,
     _get_backend,
-    capture,
+    _capture_backend_chain as capture,
     get_screenshot_backend,
 )
 from windows_mcp.uia import Rect
@@ -406,7 +406,7 @@ class TestPillowBackend:
 
 
 # ---------------------------------------------------------------------------
-# TestCapture (public API)
+# TestCapture (legacy adapters only)
 # ---------------------------------------------------------------------------
 
 

@@ -163,6 +163,11 @@ def _notice_text(tag: str | None = None) -> dict[str, str]:
     """The notice's words in the chosen language; English where it is untranslated."""
     text = dict(_NOTICE_DEFAULTS)
     text.update(text_language.gui_text(tag or text_language.gui_tag()))
+    if os.getenv("WINDOWS_MCP_COOPERATIVE") == "1":
+        chinese = (tag or text_language.gui_tag()).lower().startswith("zh")
+        text.update(shortcut="Esc", mouse_hint="",
+                    hint="按 Esc 退出操控" if chinese else "Press Esc to exit")
+        return text
     # The shortcut stays as the system names it, so a translation cannot break it.
     text["shortcut"] = _NOTICE_DEFAULTS["shortcut"]
     text["hint"] = text["hint"].replace("{shortcut}", text["shortcut"])
@@ -199,8 +204,20 @@ def _load_font(name: str, size: int) -> ImageFont.FreeTypeFont:
 
 
 def _notice_bitmap(screen_width: int) -> tuple[int, int, bytes] | None:
-    """Render both takeover methods below the ownership title."""
+    """Cooperative mode advertises only the physical Escape key."""
     tag = text_language.gui_tag()
+    if os.getenv("WINDOWS_MCP_COOPERATIVE") == "1":
+        words = _notice_text(tag)
+        label = "AI  ·  " + words["hint"]
+        font = _notice_fonts(18, words, tag)[1]
+        width = min(screen_width - 16, round(font.getlength(label)) + 38)
+        if width < 160:
+            return None
+        panel = Image.new("RGBA", (width, 42))
+        draw = ImageDraw.Draw(panel)
+        draw.rounded_rectangle((0, 0, width-1, 41), 14, fill="#14202c", outline="#5de3cd")
+        draw.text((width//2, 20), label, font=font, fill="white", anchor="mm")
+        return width, 42, premultiplied_bgra(panel, 1.0)
     notice = _render_notice(screen_width, tag)
     if notice is None and tag.partition("-")[0].lower() == "ja":
         return _render_notice(screen_width, "en", compact=True)

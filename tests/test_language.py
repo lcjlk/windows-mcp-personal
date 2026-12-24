@@ -205,7 +205,7 @@ def test_virtual_brief_catalog_keeps_tool_contracts(monkeypatch):
         for word in ("ESC_ABORT", "用户接管", "release=true", "破坏性", "超时勿重放"):
             assert word in instructions
         assert "desktop_queue" in brief["ControlStatus"][0]
-        assert "左,上,右,下" in brief["Screenshot"][0]
+        assert "完整软件窗口" in brief["Screenshot"][0]
         assert "shortcut" in brief["Batch"][0] and "授权" in brief["Batch"][0]
         assert (await catalog("zh-SG", "1", "virtual"))[1] == brief
         assert (await catalog("zh-CN", "1", "system"))[1] == full

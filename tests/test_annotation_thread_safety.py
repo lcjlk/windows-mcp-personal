@@ -37,6 +37,7 @@ import io
 import sys
 
 import pytest
+from tests import window_fixture as wf
 from PIL import Image
 
 # Adjust this import if Desktop lives elsewhere in your repo.
@@ -81,7 +82,7 @@ def _image_hash(img: Image.Image) -> str:
 def desktop(monkeypatch):
     d = Desktop()
     # Bypass real screen capture -- we only care about the drawing step.
-    monkeypatch.setattr(d, "get_screenshot", lambda capture_rect=None:
+    monkeypatch.setattr(d, "get_screenshot", lambda capture_target:
                          Image.new("RGB", (2000, 1400), color=(255, 255, 255)))
     # Make color assignment order-independent: fixed value regardless of
     # call order, so the ONLY source of run-to-run difference left is
@@ -113,7 +114,7 @@ def test_annotated_screenshot_is_deterministic(desktop):
     hashes = set()
     for _ in range(TRIALS):
         img = desktop.get_annotated_screenshot(nodes=nodes, cursor_pos=None,
-                                                grid_lines=None, capture_rect=None)
+                                                grid_lines=None, capture_target=wf.target((0,0,2000,1400)))
         hashes.add(_image_hash(img))
 
     assert len(hashes) == 1, (

@@ -22,7 +22,7 @@ from typing import Any, NamedTuple
 from fastmcp import Context
 from fastmcp.utilities.types import Image
 from mcp.types import ToolAnnotations
-from PIL import ImageGrab
+from windows_mcp.desktop import excel_guard, window_capture
 
 from windows_mcp import uia
 from windows_mcp.desktop.virtual_pointer import runtime_key
@@ -75,10 +75,10 @@ def _get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     rect = _RECT()
     if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return None
-    l, t, r, b = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
-    if r <= l or b <= t:
+    left, top, right, bottom = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    if right <= left or bottom <= top:
         return None
-    return (l, t, r, b)
+    return left, top, right, bottom
 
 
 def _clamp_rect_to_virtual_screen(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
@@ -134,6 +134,16 @@ def find_matching_windows(window: str) -> list[dict[str, Any]]:
     if not targets:
         return []
     fg = int(user32.GetForegroundWindow() or 0)
+    if any(t.startswith("hwnd:") for t in targets):
+        value = targets[0][5:]
+        if len(targets) != 1 or not value.isdecimal() or not 0 < int(value) <= 0xffffffff:
+            raise ValueError("使用单个十进制窗口句柄，例如 hwnd:12345")
+        h = int(value)
+        if (not user32.IsWindowVisible(h) or _is_window_cloaked(h)
+                or user32.GetAncestor(h, 2) != h):
+            return []
+        return [dict(hwnd=h, title=_get_window_title(h), rect=_get_window_rect(h),
+                     pid=_get_window_pid(h), is_fg=h == fg, iconic=bool(user32.IsIconic(h)))]
     found: list[dict[str, Any]] = []
     EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
@@ -174,7 +184,8 @@ def resolve_window_hwnd(window: str | None = None) -> tuple[int, str, tuple[int,
     if not found:
         raise RuntimeError(f"未找到标题包含 {window!r} 的可见窗口。")
     if len(found) != 1:
-        raise RuntimeError(f"[WINDOW_AMBIGUOUS] {window!r} 匹配多个窗口，请指定更完整的标题。")
+        choices = [(f"hwnd:{w.get('hwnd')}", w.get("pid"), w.get("is_fg")) for w in found[:8]]
+        raise RuntimeError(f"[WINDOW_AMBIGUOUS] {window!r} 请指定 window='hwnd:编号' (句柄,PID,前台) {choices}")
     top = found[0]
     return top["hwnd"], top["title"], top["rect"]
 
@@ -187,7 +198,7 @@ def get_window_capture_region(window: str | None = None) -> list[int] | None:
         return None
     if base_rect is None:
         return None
-    l, t, r, b = base_rect
+    left, top, right, bottom = base_rect
     pid = _get_window_pid(hwnd)
     user32 = ctypes.windll.user32
     EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -207,13 +218,13 @@ def get_window_capture_region(window: str | None = None) -> list[int] | None:
                         and pr[3] >= base_rect[1] - 120
                     )
                     if near_main and 20 <= pw <= 1400 and 20 <= ph <= 950:
-                        nonlocal l, t, r, b
-                        l, t = min(l, pr[0]), min(t, pr[1])
-                        r, b = max(r, pr[2]), max(b, pr[3])
+                        nonlocal left, top, right, bottom
+                        left, top = min(left, pr[0]), min(top, pr[1])
+                        right, bottom = max(right, pr[2]), max(bottom, pr[3])
         return True
 
     user32.EnumWindows(EnumWindowsProc(cb), 0)
-    cl, ct, cr, cb_y = _clamp_rect_to_virtual_screen((l, t, r, b))
+    cl, ct, cr, cb_y = _clamp_rect_to_virtual_screen((left, top, right, bottom))
     if cr <= cl or cb_y <= ct:
         return None
     return [cl, ct, cr, cb_y]
@@ -302,6 +313,7 @@ _KEEP_TYPES = {
     "CheckBoxControl",
     "RadioButtonControl",
     "ListItemControl",
+    "DataItemControl",
     "MenuItemControl",
     "TabItemControl",
     "TreeItemControl",
@@ -382,6 +394,7 @@ def _extract_window_tree(
                 desc = f"[#{idx}] {short_type} {name!r} ({cx},{cy}){flag_str}{pat_str}"
                 elements[idx] = {
                     "hwnd": hwnd,
+                    "bounds": (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
                     "index": idx,
                     "type": short_type,
                     "name": name,
@@ -646,6 +659,7 @@ def register(mcp, *, get_desktop, get_analytics):
         settle_timeout: float = 1.5,
         max_nodes: int = 240,
         query: str = "",
+        excel_name: str | None = None,
         ctx: Context = None,
     ):
         global _LAST_HWND
@@ -654,6 +668,14 @@ def register(mcp, *, get_desktop, get_analytics):
         want_shot = _as_bool(include_screenshot, "include_screenshot")
         use_settle = _as_bool(wait_settled, "wait_settled")
 
+        if excel_name is not None:
+            if window or query or want_shot:
+                raise ValueError("excel_name 仅用于独立同名预检，不能与 window、query、截图组合。")
+            return excel_guard.preflight(excel_name)
+
+        target = window_capture.bind(window) if want_shot else None
+        if target:
+            window = f"hwnd:{target.key[0]}"
         if want_text:
             text_out, _hwnd, region = capture_window_state_text(
                 window,
@@ -675,14 +697,17 @@ def register(mcp, *, get_desktop, get_analytics):
             warning = input_warning(hwnd)
             if warning:
                 text_out += "\n" + warning
-        if not want_shot or not region:
+        from windows_mcp import vision
+        if vision.status()["enabled"]:
+            text_out += "\n[Vision=ON]"
+        if not want_shot:
             return text_out
 
         # 复用 Batch 的自适应 <=8000B 内联压缩器
         from windows_mcp.tools.batch import _encode_image_bytes
 
-        bbox = tuple(region)
-        img = ImageGrab.grab(bbox=bbox)
+        region = target.rect
+        img = window_capture.capture(target)
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         raw_png = buf.getvalue()
@@ -690,10 +715,10 @@ def register(mcp, *, get_desktop, get_analytics):
             raw_png, image_format="jpeg", jpeg_quality=75, inline_max_bytes=_DEFAULT_INLINE_MAX_BYTES
         )
         if len(encoded) > _DEFAULT_INLINE_MAX_BYTES:
-            return f"{text_out}\nImgOmitted(编码后 {len(encoded)}B 超过硬上限 {_DEFAULT_INLINE_MAX_BYTES}B，请缩小窗口或用局部 region)"
+            return f"{text_out}\nImgOmitted(编码后 {len(encoded)}B 超过硬上限 {_DEFAULT_INLINE_MAX_BYTES}B，请改用 Screenshot 指定完整窗口)"
         meta = (
             f"\nOrigin=({region[0]},{region[1]}) "
-            f"Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded)}B) "
+            f"WindowSize={img.width}x{img.height} Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded)}B) "
             f"Scale={scale_factor}"
         )
         return [text_out + meta, Image(data=encoded, format=out_fmt)]

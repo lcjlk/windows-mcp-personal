@@ -1,0 +1,235 @@
+"""Read-only Win32 evidence for Excel UI transitions. No Excel automation API."""
+
+import ctypes
+from ctypes import wintypes as wt
+from pathlib import PureWindowsPath
+import re
+import time
+
+import win32gui as gui
+import win32process
+
+from windows_mcp import uia
+from windows_mcp.desktop import focus_recovery as focus
+from windows_mcp.infrastructure import activity
+
+
+class _ThreadInfo(ctypes.Structure):
+    _fields_ = [
+        ("size", wt.DWORD), ("flags", wt.DWORD),
+        ("active", wt.HWND), ("focus", wt.HWND), ("capture", wt.HWND),
+        ("menu", wt.HWND), ("move", wt.HWND), ("caret", wt.HWND), ("rect", wt.RECT),
+    ]
+
+
+def focused_child(hwnd):
+    info = _ThreadInfo()
+    info.size = ctypes.sizeof(info)
+    if (ctypes.windll.user32.GetGUIThreadInfo(0, ctypes.byref(info))
+            and info.active == hwnd and info.focus
+            and gui.GetAncestor(info.focus, 2) == hwnd):
+        return info.focus
+    return 0
+
+
+def ribbon_ready(hwnd):
+    child = focused_child(hwnd)
+    if not child or gui.GetClassName(child) != "NetUIHWND":
+        return False
+    thread = win32process.GetWindowThreadProcessId(hwnd)
+    tip = 0
+    for _ in range(128):
+        tip = gui.FindWindowEx(0, tip, "MSO_KEYTIP_WINDOW_CLASS", None)
+        if not tip:
+            break
+        if gui.IsWindowVisible(tip) and win32process.GetWindowThreadProcessId(tip) == thread:
+            return True
+    return False
+
+
+def check_target(session, hwnd):
+    session.checkpoint()
+    if (not session.target or session.target[0][0] != hwnd
+            or gui.GetForegroundWindow() != hwnd
+            or session.owner.shared_input_at != session.last_input
+            or focus.window_stamp(hwnd) != session.target[0][:4] or focus.input_warning(hwnd)):
+        raise focus.StopFocus("[FOCUS_CHANGED] Excel 窗口或用户输入变化，已停止。")
+
+
+def require_ribbon(session, hwnd):
+    """Never turn a failed Alt into literal text in the worksheet."""
+    deadline = time.monotonic() + .35
+    while True:
+        check_target(session, hwnd)
+        if ribbon_ready(hwnd):
+            return
+        if time.monotonic() >= deadline:
+            activity.count("ribbon_stops")
+            raise focus.StopFocus("[CONTEXT_LOST] 未确认 Excel 功能区按键提示，后续字符未发送。")
+        time.sleep(.015)
+
+
+def on_ribbon_tab(session, hwnd):
+    """Alt toggles OFF if a previous UIA tab selection still owns focus."""
+    check_target(session, hwnd)
+    child = focused_child(hwnd)
+    if not child or gui.GetClassName(child) != "NetUIHWND":
+        return False
+    ctrl = uia.GetFocusedControl()
+    return bool(ctrl and ctrl.ProcessId == session.target[0][1]
+                and ctrl.ClassName == "NetUIRibbonTab" and ctrl.ControlTypeName == "TabItemControl"
+                and not ctrl.IsOffscreen and ctrl.IsEnabled)
+
+
+def require_grid_for_goto(session, hwnd):
+    """Protect against Ctrl+G during chart editing or after a ribbon transition."""
+    check_target(session, hwnd)
+    ctrl = uia.GetFocusedControl()
+    if not ctrl or ctrl.ProcessId != session.target[0][1]:
+        raise focus.StopFocus("[CONTEXT_LOST] 无法确认 Excel 焦点，未打开定位。")
+    if ctrl.ControlTypeName == "ImageControl" or (
+        ctrl.ControlTypeName == "EditControl" and ctrl.Name in {"图表标题", "Chart Title"}
+    ):
+        raise focus.StopFocus("[CONTEXT_LOST] 仍选中对象或图表标题。先退出对象并核对网格焦点。")
+    if ctrl.ClassName != "XLSpreadsheetCell" or ctrl.IsOffscreen or not ctrl.IsEnabled:
+        raise focus.StopFocus("[CONTEXT_LOST] Excel 尚未回到网格，未打开定位。")
+
+
+def grid_pane(hwnd, pid):
+    """Excel briefly exposes a pane instead of a cell after leaving a chart."""
+    desk = gui.FindWindowEx(hwnd, 0, "XLDESK", None)
+    if not desk or not gui.IsWindowVisible(desk) or not gui.IsWindowEnabled(desk):
+        return False
+    child = focused_child(hwnd)
+    if not child or not (child == desk or (
+            gui.GetClassName(child) == "EXCEL7" and gui.GetParent(child) == desk)):
+        return False
+    ctrl = uia.GetFocusedControl()
+    return bool(ctrl and ctrl.ProcessId == pid and ctrl.ClassName == "XLDESK"
+                and ctrl.ControlTypeName == "PaneControl" and ctrl.NativeWindowHandle == desk
+                and ctrl.IsEnabled and not ctrl.IsOffscreen and focused_child(hwnd) == child)
+
+
+def tab_editor(hwnd):
+    child = focused_child(hwnd)
+    if (child and gui.GetClassName(child) == "EXCEL="
+            and gui.GetClassName(gui.GetParent(child)) == "XLDESK"
+            and gui.IsWindowVisible(child) and gui.IsWindowEnabled(child)):
+        return child
+    return 0
+
+
+def check_sheet_names(old, new):
+    for name in (old, new):
+        if (not isinstance(name, str) or not name.strip() or len(name.encode("utf-16-le")) > 62
+                or name.startswith("'") or name.endswith("'") or re.search(r"[:\\/?*\[\]\x00-\x1f]", name)):
+            raise ValueError("需要合法的 Excel 工作表原名 expected_sheet 和新名 name。")
+    if old == new:
+        raise ValueError("新旧表名相同。")
+
+
+def workbook_name(value):
+    if (not isinstance(value, str) or not value.strip() or value != value.strip()
+            or re.search(r'[<>:"/\\|?*\x00-\x1f]', value)
+            or PureWindowsPath(value).suffix.casefold() not in {".xlsx", ".xlsm", ".xlsb", ".xls"}):
+        raise ValueError("excel_name 需要带扩展名的 Excel 文件名，不含路径。")
+    return value
+
+
+def matching_workbooks(name):
+    """Find same-basename XLMAINs even when minimized, with or without extensions."""
+    name = workbook_name(name)
+    names = (name.casefold(), PureWindowsPath(name).stem.casefold())
+    matches = []
+
+    def collect(hwnd, _):
+        try:
+            if not gui.IsWindowVisible(hwnd) or gui.GetClassName(hwnd) != "XLMAIN":
+                return
+            title = gui.GetWindowText(hwnd).strip().casefold()
+            # Allow Excel window suffixes and the read-only decoration.
+            for candidate in names:
+                if title.startswith(candidate) and re.fullmatch(
+                    r"(?::\d+| - \d+)?(?:\s*\[[^]]+\])?(?:\s*[-–]\s*(?:microsoft )?excel)?",
+                    title[len(candidate):],
+                ):
+                    matches.append((hwnd, focus.window_pid(hwnd), bool(gui.IsIconic(hwnd))))
+                    return
+        except (OSError, gui.error):
+            return
+
+    gui.EnumWindows(collect, None)
+    return matches
+
+
+def preflight(name):
+    matches = matching_workbooks(name)
+    if not matches:
+        return "Excel: 未发现同名顶层窗口，仍需核对目录及覆盖提示。"
+    activity.count("excel_conflicts")
+    return (f"[EXCEL_NAME_CONFLICT] 同名候选 (hwnd,PID,最小化) {matches[:8]}。"
+            "保留旧窗口，打开时用 Excel /x 隔离，同批末步 await_excel(name=文件名) 确认新实例。")
+
+
+def guard_explorer_open(hwnd, name):
+    """Excel's DDE open may activate an old same-name document instead."""
+    if (isinstance(name, str) and name.casefold().endswith((".xlsx", ".xlsm", ".xlsb", ".xls"))
+            and gui.GetClassName(hwnd) == "CabinetWClass"):
+        notice = preflight(name)
+        if notice.startswith("[EXCEL_NAME_CONFLICT]"):
+            raise focus.StopFocus(notice + " 未双击。")
+
+
+def await_instance(session, name, previous_pids, original_input, timeout):
+    """Only observe a GUI launch made explicitly by the caller. Never launch
+    anything here and never fallback to a title match in an existing process.
+    """
+    deadline = time.monotonic() + timeout
+    previous = None
+    while True:
+        session.checkpoint()
+        if session.owner.shared_input_at != original_input:
+            raise focus.StopFocus("[FOCUS_CHANGED] 等待独立实例期间用户输入变化。")
+        fresh = [(h, pid) for h, pid, minimized in matching_workbooks(name)
+                 if not minimized and pid not in previous_pids]
+        if len(fresh) > 1:
+            raise focus.StopFocus("[WINDOW_AMBIGUOUS] 出现多个新实例，未自动选择。")
+        current = None
+        if fresh:
+            hwnd, pid = fresh[0]
+            if (gui.GetForegroundWindow() == hwnd and gui.IsWindowEnabled(hwnd)
+                    and not focus.input_warning(hwnd)):
+                stamp = focus.window_stamp(hwnd)
+                if stamp[1] == pid and stamp == previous:
+                    session.checkpoint()
+                    if (gui.GetForegroundWindow() == hwnd and focus.window_stamp(hwnd) == stamp
+                            and session.owner.shared_input_at == original_input):
+                        return hwnd, pid
+                current = stamp
+        previous = current
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise focus.StopFocus("[WINDOW_TIMEOUT] 未确认新进程中的同名工作簿。未切换、未重放。")
+        time.sleep(min(.06, remaining))
+
+
+def guard_save_as(hwnd, text):
+    if not text.casefold().endswith((".xlsx", ".xlsm", ".xlsb", ".xls")):
+        return
+    if gui.GetClassName(hwnd) != "#32770" or gui.GetWindowText(hwnd).casefold() not in (
+        "另存为", "save as", "另存新檔"
+    ):
+        return
+    pid = focus.window_pid(hwnd)
+    name = PureWindowsPath(text).name
+    if not name or re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+        return
+    for other, process, _ in matching_workbooks(name):
+        # Don't block Ctrl+S/Save As on the document itself. A disabled owner
+        # is distinguishable from another workbook by its actual owner chain.
+        if process == pid and gui.GetAncestor(hwnd, 3) != other:
+            activity.count("excel_conflicts")
+            raise focus.StopFocus(
+                f"[EXCEL_NAME_CONFLICT] 本进程已有同名候选 hwnd:{other}，未粘贴。"
+                "请在新实例中处理或另用临时文件名，勿关闭旧工作簿。"
+            )

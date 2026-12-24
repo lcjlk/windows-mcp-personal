@@ -2147,38 +2147,42 @@ def GetClipboardText() -> str:
     return ""
 
 
-def SetClipboardText(text: str) -> bool:
+def SetClipboardText(text: str, *, expected_sequence: int | None = None) -> bool:
     """
     Return bool, True if succeed otherwise False.
     """
     ret = False
     with _ClipboardLock:
         if _OpenClipboard(0):
-            ctypes.windll.user32.EmptyClipboard()
-            # Size in UTF-16 units, not code points: a character outside the
-            # BMP occupies two units, so len(text) under-allocates and
-            # wcsncpy would stop short of the tail and skip the terminating
-            # NUL, leaving an unterminated CF_UNICODETEXT on the clipboard.
-            unitCount = len(text.encode("utf-16-le")) // 2
-            textByteLen = (unitCount + 1) * 2
-            hClipboardData = ctypes.windll.kernel32.GlobalAlloc(0x2, textByteLen)  # GMEM_MOVEABLE
-            hDestText = ctypes.windll.kernel32.GlobalLock(ctypes.c_void_p(hClipboardData))
-            ctypes.cdll.msvcrt.wcsncpy(
-                ctypes.c_wchar_p(hDestText),
-                ctypes.c_wchar_p(text),
-                ctypes.c_size_t(textByteLen // 2),
-            )
-            ctypes.windll.kernel32.GlobalUnlock(ctypes.c_void_p(hClipboardData))
-            # system owns hClipboardData after calling SetClipboardData,
-            # application can not write to or free the data once ownership has been transferred to the system
-            if ctypes.windll.user32.SetClipboardData(
-                ctypes.c_uint(ClipboardFormat.CF_UNICODETEXT),
-                ctypes.c_void_p(hClipboardData),
-            ):
-                ret = True
-            else:
-                ctypes.windll.kernel32.GlobalFree(ctypes.c_void_p(hClipboardData))
-            ctypes.windll.user32.CloseClipboard()
+            try:
+                if expected_sequence is not None and ctypes.windll.user32.GetClipboardSequenceNumber() != expected_sequence:
+                    return False
+                ctypes.windll.user32.EmptyClipboard()
+                # Size in UTF-16 units, not code points: a character outside the
+                # BMP occupies two units, so len(text) under-allocates and
+                # wcsncpy would stop short of the tail and skip the terminating
+                # NUL, leaving an unterminated CF_UNICODETEXT on the clipboard.
+                unitCount = len(text.encode("utf-16-le")) // 2
+                textByteLen = (unitCount + 1) * 2
+                hClipboardData = ctypes.windll.kernel32.GlobalAlloc(0x2, textByteLen)  # GMEM_MOVEABLE
+                hDestText = ctypes.windll.kernel32.GlobalLock(ctypes.c_void_p(hClipboardData))
+                ctypes.cdll.msvcrt.wcsncpy(
+                    ctypes.c_wchar_p(hDestText),
+                    ctypes.c_wchar_p(text),
+                    ctypes.c_size_t(textByteLen // 2),
+                )
+                ctypes.windll.kernel32.GlobalUnlock(ctypes.c_void_p(hClipboardData))
+                # system owns hClipboardData after calling SetClipboardData,
+                # application can not write to or free the data once ownership has been transferred to the system
+                if ctypes.windll.user32.SetClipboardData(
+                    ctypes.c_uint(ClipboardFormat.CF_UNICODETEXT),
+                    ctypes.c_void_p(hClipboardData),
+                ):
+                    ret = True
+                else:
+                    ctypes.windll.kernel32.GlobalFree(ctypes.c_void_p(hClipboardData))
+            finally:
+                ctypes.windll.user32.CloseClipboard()
     return ret
 
 
@@ -2232,7 +2236,7 @@ def GetClipboardSnapshot() -> List[Tuple[int, bytes]] | None:
     return snapshot
 
 
-def SetClipboardSnapshot(snapshot: List[Tuple[int, bytes]]) -> bool:
+def SetClipboardSnapshot(snapshot: List[Tuple[int, bytes]], *, expected_sequence: int | None = None) -> bool:
     """
     Replace the clipboard with a snapshot from GetClipboardSnapshot.
     Return bool, True if succeed otherwise False.
@@ -2241,6 +2245,8 @@ def SetClipboardSnapshot(snapshot: List[Tuple[int, bytes]]) -> bool:
     with _ClipboardLock:
         if _OpenClipboard(0):
             try:
+                if expected_sequence is not None and ctypes.windll.user32.GetClipboardSequenceNumber() != expected_sequence:
+                    return False
                 ctypes.windll.user32.EmptyClipboard()
                 ret = True
                 for clipboardFormat, data in snapshot:

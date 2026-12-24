@@ -2,7 +2,6 @@
 
 import threading
 import time
-from contextlib import contextmanager
 from unittest.mock import Mock
 
 from PIL import Image
@@ -470,122 +469,59 @@ def test_two_captures_are_serialized(monkeypatch):
 
 
 @pytest.mark.parametrize("backend", ["dxcam", "mss", "pillow"])
-def test_screenshot_capture_runs_only_while_indicator_hidden(monkeypatch, backend):
-    events = []
-
-    @contextmanager
-    def suspended():
-        events.append("hide")
-        try:
-            yield
-        finally:
-            events.append("restore")
-
-    monkeypatch.setattr(control_overlay, "suspend_for_capture", suspended)
-    monkeypatch.setattr(
-        flash_overlay, "cancel_active_flash", lambda: events.append("cancel flash") or True
-    )
-    monkeypatch.setattr(
-        flash_overlay, "show_capture_flash", lambda rect: events.append("show flash")
-    )
-    monkeypatch.setattr(
-        "windows_mcp.desktop.service.screenshot_capture.capture",
-        lambda rect: (events.append("capture") or Image.new("RGB", (2, 2)), backend),
-    )
+def test_indicator_stays_visible_for_window_only_capture(monkeypatch, backend):
+    from windows_mcp.desktop import window_capture
+    from tests.window_fixture import target
+    monkeypatch.setenv("WINDOWS_MCP_SCREENSHOT_BACKEND", backend)
+    monkeypatch.setattr(control_overlay, "suspend_for_capture", Mock(side_effect=AssertionError))
+    capture = Mock(return_value=Image.new("RGB", (800,600)))
+    monkeypatch.setattr(window_capture, "capture", capture)
     desktop = Desktop.__new__(Desktop)
-    desktop.get_screenshot()
-    assert desktop._last_screenshot_backend == backend
-    assert events == ["hide", "cancel flash", "capture", "restore", "show flash"]
+    desktop.get_screenshot(capture_target=target())
+    assert desktop._last_screenshot_backend == "PrintWindow"
+    capture.assert_called_once_with(target())
 
 
-def test_screenshot_error_restores_indicator_without_flash(monkeypatch):
-    events = []
-
-    @contextmanager
-    def suspended():
-        events.append("hide")
-        try:
-            yield
-        finally:
-            events.append("restore")
-
-    monkeypatch.setattr(control_overlay, "suspend_for_capture", suspended)
-    monkeypatch.setattr(flash_overlay, "cancel_active_flash", lambda: True)
-    monkeypatch.setattr(flash_overlay, "show_capture_flash", lambda rect: events.append("flash"))
-
-    def failing_capture(rect):
-        events.append("capture")
-        raise OSError("capture failed")
-
-    monkeypatch.setattr("windows_mcp.desktop.service.screenshot_capture.capture", failing_capture)
+def test_failed_window_capture_never_flashes_or_hides(monkeypatch):
+    from tests.window_fixture import target
+    monkeypatch.setattr(control_overlay, "suspend_for_capture", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(flash_overlay, "show_capture_flash", Mock(side_effect=AssertionError))
+    monkeypatch.setattr("windows_mcp.desktop.window_capture.capture", Mock(side_effect=OSError("capture failed")))
     with pytest.raises(OSError, match="capture failed"):
-        Desktop.__new__(Desktop).get_screenshot()
-    assert events == ["hide", "capture", "restore"]
+        Desktop.__new__(Desktop).get_screenshot(capture_target=target())
 
 
-def test_stalled_capture_releases_physical_input_and_keeps_status_available(monkeypatch):
+def test_stalled_window_capture_keeps_esc_available(monkeypatch):
+    from tests.window_fixture import target
+    monkeypatch.setenv("WINDOWS_MCP_COOPERATIVE", "1")
     owner = control.ControlCoordinator()
-    with owner._lock:
-        owner._set_locked("ready")
-    owner.set_health_probe(lambda: True)
-    owner.subscribe(
-        lambda status: owner.arm_visible(status["generation"]) if status["state"] == "ai" else None
-    )
+    owner._state = "ready"
     token = owner.begin_call("Screenshot")
     started, release = threading.Event(), threading.Event()
-    monkeypatch.setattr("windows_mcp.desktop.service.get_controller", lambda: owner)
-    monkeypatch.setattr(flash_overlay, "cancel_active_flash", lambda: True)
-    monkeypatch.setattr(flash_overlay, "show_capture_flash", lambda rect: None)
 
-    @contextmanager
-    def hidden():
-        assert not owner._suppress
-        yield
-
-    def capture(rect):
+    def capture(bound):
         started.set()
-        assert release.wait(2.0)
-        return Image.new("RGB", (2, 2)), "test"
+        assert release.wait(2)
+        return Image.new("RGB", (800,600))
 
-    monkeypatch.setattr(control_overlay, "suspend_for_capture", hidden)
-    monkeypatch.setattr("windows_mcp.desktop.service.screenshot_capture.capture", capture)
-    result = []
-    worker = threading.Thread(
-        target=lambda: result.append(Desktop.__new__(Desktop).get_screenshot())
-    )
+    monkeypatch.setattr("windows_mcp.desktop.window_capture.capture", capture)
+    worker = threading.Thread(target=Desktop.__new__(Desktop).get_screenshot, kwargs={"capture_target":target()})
     worker.start()
     try:
-        assert started.wait(1.0)
-        assert not owner._suppress
+        assert started.wait(1)
+        owner.checkpoint(token)
         assert owner.status()["state"] == "ai"
+        owner._handle(("hotkey",))
+        assert owner.status()["state"] == "user"
         with pytest.raises(control.ControlBlocked):
             owner.checkpoint(token)
-        owner._handle(("key",))  # Input delivered during the hidden interval wins.
-        assert owner.status()["state"] == "user"
     finally:
         release.set()
-        worker.join(timeout=2.0)
+        worker.join(timeout=2)
     assert not worker.is_alive()
-    assert result and not owner._suppress
 
 
-def test_unclosed_flash_prevents_new_capture(monkeypatch):
-    events = []
-
-    @contextmanager
-    def suspended():
-        events.append("hide")
-        try:
-            yield
-        finally:
-            events.append("restore")
-
-    monkeypatch.setattr(control_overlay, "suspend_for_capture", suspended)
-    monkeypatch.setattr(flash_overlay, "cancel_active_flash", lambda: False)
-    monkeypatch.setattr(
-        "windows_mcp.desktop.service.screenshot_capture.capture",
-        lambda rect: events.append("capture"),
-    )
-    with pytest.raises(RuntimeError, match="did not close"):
+def test_unbound_capture_cannot_use_desktop_flash(monkeypatch):
+    monkeypatch.setattr(flash_overlay, "show_capture_flash", Mock(side_effect=AssertionError))
+    with pytest.raises(ValueError, match="WINDOW_REQUIRED"):
         Desktop.__new__(Desktop).get_screenshot()
-    assert events == ["hide", "restore"]

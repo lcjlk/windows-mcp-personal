@@ -83,6 +83,7 @@ def main():
     user.SetWindowDisplayAffinity(hwnd, 0x11)
     marker = gui.CreateWindowEx(0x080800A8, "Static", "MCP 虚拟指针",
                                 0x80000000, 0, 0, 0, 0, 0, 0, 0, None)
+    # Keep the live pointer visible only on the interactive desktop.
     user.SetWindowDisplayAffinity(marker, 0x11)
     icon = Image.new("RGBA", (60, 64))
     pen = ImageDraw.Draw(icon)
@@ -90,8 +91,18 @@ def main():
                 fill="#12CCAC", outline="#113446", width=3)
     pen.ellipse((35, 38, 58, 61), fill="#14202C", outline="#5DE3CD", width=2)
     pen.text((47, 49), "AI", font=font(12, True), fill="white", anchor="mm")
-    icon = icon.resize((round(30 * scale), round(32 * scale)), Image.Resampling.LANCZOS)
-    pixels = premultiplied_bgra(icon, 1)
+    icon = icon.resize((round(40 * scale), round(43 * scale)), Image.Resampling.LANCZOS)
+    radius = round(21 * scale)
+    frames = []
+    for clicked in (False, True):
+        frame = Image.new("RGBA", (icon.width + radius, icon.height + radius))
+        if clicked:
+            draw = ImageDraw.Draw(frame)
+            draw.ellipse((1, 1, 2*radius-1, 2*radius-1), fill="#ffb60044",
+                         outline="#ff9800", width=max(2, round(3*scale)))
+        frame.alpha_composite(icon, (radius, radius))
+        frames.append(premultiplied_bgra(frame, 1))
+    ring_until = 0
     marker_until = 0
     events = queue.SimpleQueue()
 
@@ -115,14 +126,16 @@ def main():
         old = current
         busy = current and not current[3] and current[4] == "running"
         try:
-            event = events.get(timeout=0.07 if busy else 0.2)
+            event = events.get(timeout=0.05 if ring_until or busy else 0.2)
             if event is None:
                 break
             if event[0] == "pointer":
-                _, mx, my = event
-                _push_bitmap(marker, mx, my, *icon.size, pixels)
-                gui.SetWindowPos(marker, -1, mx, my, *icon.size, 0x0050)
-                marker_until = time.monotonic() + 1.6
+                _, mx, my, clicked = event
+                mx, my = mx - radius, my - radius
+                _push_bitmap(marker, mx, my, *frame.size, frames[int(clicked)])
+                gui.SetWindowPos(marker, -1, mx, my, *frame.size, 0x0050)
+                ring_until = time.monotonic() + .55 if clicked else 0
+                marker_until = time.monotonic() + 2.4
                 continue
             ident, label, count, total, status = event
             if status == "running":
@@ -136,6 +149,9 @@ def main():
             if current and not active and time.monotonic() > hide_at:
                 gui.ShowWindow(hwnd, 0)
                 current = None
+        if ring_until and time.monotonic() > ring_until:
+            _push_bitmap(marker, mx, my, *frame.size, frames[0])
+            ring_until = 0
         if marker_until and time.monotonic() > marker_until:
             gui.ShowWindow(marker, 0)
             marker_until = 0

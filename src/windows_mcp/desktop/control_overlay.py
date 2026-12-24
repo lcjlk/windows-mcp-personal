@@ -8,11 +8,13 @@ from collections.abc import Callable
 from contextlib import contextmanager
 import ctypes
 import logging
+import os
 import threading
 import time
 from ctypes import wintypes
 
-from windows_mcp.desktop import flash_overlay
+from windows_mcp.desktop import coop_banner, flash_overlay
+from windows_mcp.desktop.overlay_bitmap import premultiplied_bgra
 from windows_mcp.desktop.control_overlay_art import (
     _BORDER,
     _CURSOR_SIZE,
@@ -204,7 +206,7 @@ def _build_layers(
                     )
                     if beat is not None:
                         beat()
-            banner = _notice_bitmap(width) if notice else None
+            banner = _notice_bitmap(width) if notice and os.getenv("WINDOWS_MCP_COOPERATIVE") != "1" else None
             if banner is not None:
                 notice_width, notice_height, bitmap = banner
                 # Narrow monitors retain the aura without letting its window spill onto a neighbor.
@@ -280,6 +282,12 @@ class _Indicator:
         self.thread = threading.Thread(
             target=self._run, name="windows-mcp-control-indicator", daemon=True
         )
+        self.notice_windows = ()
+        self.shared = os.getenv("WINDOWS_MCP_COOPERATIVE") == "1"
+        self.progress = coop_banner.Progress()
+        self.panel = None
+        self.panel_key = None
+        self.panel_poll = 0
         self.active = False
         self.pending = False
         self.consent = False
@@ -334,6 +342,8 @@ class _Indicator:
                 self.generation = generation
             if active is not None:
                 self.active = active
+                if not active and self.shared:
+                    self.progress = coop_banner.Progress()
             if pending is not None:
                 self.pending = pending
             if consent is not None:
@@ -423,6 +433,33 @@ class _Indicator:
         # A float store is atomic; the watchdog only reads it.
         self.heartbeat = time.monotonic()
 
+    def _update_panel(self, rects, event):
+        if not event:
+            if self.panel_key is not None:
+                self.panel.hide()
+                self.panel_key = None
+            return
+        now = time.monotonic()
+        if self.panel_key is None or now >= self.panel_poll or event[0] != self.panel_key[1][0]:
+            self.panel_layout = coop_banner.active_layout(rects)
+            self.panel_caption = coop_banner.queue_caption()
+            self.panel_poll = now + .2
+        box = self.panel_layout
+        # Only animate an indeterminate step. Idle indicators reuse the last bitmap.
+        phase = int(now * 12) if event[-1] == "running" and not event[3] else 0
+        key = box, event, self.panel_caption, phase
+        if self.panel_key == key:
+            return
+        bitmap = premultiplied_bgra(coop_banner.render(box, event, *self.panel_caption), 1)
+        if self.panel is None:
+            self.panel = _Layer(box.x, box.y, box.width, box.height, bitmap, "progress_notice", breathes=False)
+        else:
+            self.panel.width, self.panel.height = box.width, box.height
+            self.panel.draw(bitmap, box.x, box.y)
+        if self.panel_key is None or self.panel_key[0] != box:
+            self.panel.show()
+        self.panel_key = key
+
     def _run(self) -> None:
         layers: list[_Layer] = []
         ring: _Layer | None = None
@@ -453,6 +490,7 @@ class _Indicator:
                     # A consent prompt shows amber edges alone; its dialog explains them.
                     shown = active or self.consent
                     amber = pending or not active
+                    progress = self.progress.current() if self.shared and active and not suspended else None
                     ripple, self.ripple = self.ripple, None
                 if shown:
                     if not was_shown:
@@ -481,15 +519,16 @@ class _Indicator:
                         for layer in layers:
                             if layer.breathes:
                                 layer.set_opacity(opacity)
-                        if not amber:
+                        follow = not amber and os.getenv("WINDOWS_MCP_COOPERATIVE") != "1"
+                        if follow:
                             ring.set_opacity(opacity)
                         if not visible:
                             for layer in layers:
                                 layer.show()
-                            if not amber:
+                            if follow:
                                 ring.show()
                             visible = True
-                        if not amber:
+                        if follow:
                             point = wintypes.POINT()
                             if _user32.GetCursorPos(ctypes.byref(point)):
                                 ring.move(point.x - _CURSOR_SIZE // 2, point.y - _CURSOR_SIZE // 2)
@@ -501,6 +540,10 @@ class _Indicator:
                     if ring:
                         ring.hide()
                     visible = False
+                if self.shared:
+                    self._update_panel(rects, progress)
+                    if self.panel:
+                        flash_overlay._pump_messages(self.panel.hwnd)
                 if ripple is not None:
                     ripple_point, ripple_start = ripple, time.monotonic()
                 frame = -1
@@ -536,6 +579,11 @@ class _Indicator:
                     flash_overlay._pump_messages(ripple_layer.hwnd)
                 with self.condition:
                     self.heartbeat = time.monotonic()
+                    self.notice_windows = tuple(
+                        layer.hwnd for layer in layers if not layer.breathes
+                    ) if visible else ()
+                    if self.panel_key:
+                        self.notice_windows = (self.panel.hwnd,)
                     self.applied = version
                     # The timed-out caller already failed. Once the latest state
                     # is on screen, a later attempt may take a lease again.
@@ -552,6 +600,8 @@ class _Indicator:
                 self.condition.notify_all()
         finally:
             self.started.set()
+            if self.panel:
+                self.panel.close()
             for layer in reversed(layers):
                 layer.close()
             if ring:
@@ -714,3 +764,29 @@ def suspend_for_capture():
         finally:
             if indicator:
                 indicator.change(suspended=-1)
+
+
+def post_progress(event):
+    """Deliver activity to the acknowledged control layer, including between steps."""
+    with _lock:
+        indicator = _instance
+    if indicator is None or not indicator.shared:
+        return False
+    with indicator.condition:
+        if indicator.active:
+            indicator.progress.update(event)
+    return True
+
+
+def notice_status():
+    """Report real HWND visibility without exporting overlay pixels."""
+    with _lock:
+        indicator = _instance
+    handles = indicator.notice_windows if indicator else ()
+    key = getattr(indicator, "panel_key", None)
+    box = key[0] if key else None
+    return {"visible": sum(bool(_user32.IsWindowVisible(h)) for h in handles),
+            "panel": dict(x=box.x, y=box.y, width=box.width, height=box.height,
+                          scale=round(box.scale, 3), compact=box.compact) if box else None,
+            "layout": "top_center" if os.getenv("WINDOWS_MCP_COOPERATIVE") == "1" else "standard",
+            "exit": "physical_esc" if os.getenv("WINDOWS_MCP_COOPERATIVE") == "1" else "standard"}

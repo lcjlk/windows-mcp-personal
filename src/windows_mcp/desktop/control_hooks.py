@@ -1,6 +1,7 @@
 """Fast physical-input hook callbacks; never wait for UI or MCP work."""
 
 import ctypes
+import os
 import time
 from typing import Any
 
@@ -31,6 +32,15 @@ _DBE_MODE_VKS = range(0xF0, 0xF7)
 _KOREAN_IME_VKS = frozenset({0x15, 0x19})
 
 
+def _yield_to_user(owner):
+    """Only physical Esc ends a cooperative lease, including during capture."""
+    if owner._state == "ai" and not owner._fast_takeover:
+        owner._fast_takeover = True
+        owner._suppress = False
+        owner.input_ledger.block_new()
+        owner._queue(("hotkey",))
+
+
 def physical_mouse(owner: Any, code: int, wparam: int, lparam: int) -> int:
     """Handle a physical mouse hook callback without waiting on other threads."""
     if code < 0:
@@ -47,23 +57,28 @@ def physical_mouse(owner: Any, code: int, wparam: int, lparam: int) -> int:
             return _user32.CallNextHookEx(owner._mouse_hook, code, wparam, lparam)
         valid = True
         button = _mouse_button(wparam, data.mouseData)
-        # Some wireless receivers stream WM_MOUSEMOVE at an unchanged position
-        # for as long as they are powered. Counting that as user activity keeps
-        # the coordinator in "user" forever, so only a button or real cursor
-        # displacement counts. Motion is still swallowed, but does not interrupt
-        # AI until the raw accumulator confirms a deliberate takeover.
-        active = button is not None or point != owner._last_point
+        # Shared pointer motion affects GetLastInputInfo (focus recovery), not
+        # ownership. Updating the takeover timestamp would also block ready calls.
+        shared = os.getenv("WINDOWS_MCP_COOPERATIVE") == "1"
+        active = button is not None or wparam in (0x20A, 0x20E)
+        if not shared:
+            active = active or point != owner._last_point
         owner._last_point = point
+        pause = shared and owner._state == "ai"
         if active:
-            owner._last_physical_event = time.monotonic()
+            if pause:
+                owner.shared_input_kind = ("button_down" if button[1] else "button_up") if button else "wheel"
+                owner.shared_input_at = time.monotonic()
+            else:
+                owner._last_physical_event = time.monotonic()
         if button:
             if button[1]:
                 owner._mouse_down.add(button[0])
             else:
                 owner._mouse_down.discard(button[0])
-        if active:
+        if active and not pause:
             owner._queue(("point", data.pt.x, data.pt.y, int(wparam)))
-        if owner._suppress and not owner._emergency:
+        if not shared and owner._suppress and not owner._emergency:
             if time.monotonic() <= owner._deadline:
                 return 1
             owner._fail_open()
@@ -90,9 +105,15 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
         data = ctypes.cast(lparam, ctypes.POINTER(_KeyHookData)).contents
         if data.flags & 0x10:  # LLKHF_INJECTED: AI SendInput stays usable.
             return _user32.CallNextHookEx(owner._key_hook, code, wparam, lparam)
-        owner._last_physical_event = time.monotonic()
         vk = int(data.vkCode)
         down = wparam in (0x100, 0x104)
+        shared = os.getenv("WINDOWS_MCP_COOPERATIVE") == "1"
+        pause = shared and owner._state == "ai" and vk != 0x1B
+        if pause:
+            owner.shared_input_kind = "key_down" if down else "key_up"
+            owner.shared_input_at = time.monotonic()
+        else:
+            owner._last_physical_event = time.monotonic()
         # Japanese NLS mode keys report the active input mode and the Korean Hangul/Hanja
         # keys never send an up: neither is a physical hold. Keep activity and suppression
         # handling, but do not record these as held/delivered keys.
@@ -105,6 +126,9 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
                 owner._pressed.add(vk)
             else:
                 owner._pressed.discard(vk)
+        if shared and down and vk == 0x1B:
+            owner.esc_serial += 1
+            _yield_to_user(owner)
         if vk in owner._quarantine:
             if not down:
                 owner._quarantine.discard(vk)
@@ -112,6 +136,7 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
             return 1
         if (
             down
+            and not shared
             and vk == 0x08
             and not was_down
             and not owner._fast_takeover
@@ -124,8 +149,9 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
             owner.input_ledger.block_new()
             owner._queue(("hotkey",))
             return 1
-        owner._queue(("key",))
-        if owner._suppress and not owner._emergency:
+        if not pause:
+            owner._queue(("key",))
+        if not shared and owner._suppress and not owner._emergency:
             if time.monotonic() <= owner._deadline:
                 return 1
             owner._fail_open()
@@ -148,6 +174,9 @@ def raw_input(owner: Any, lparam: int) -> None:
         return  # Null devices can be touchpads; do not infer source.
     if not raw[1] and not raw[2]:
         return  # A zero-delta report is device chatter, not user activity.
+    if os.getenv("WINDOWS_MCP_COOPERATIVE") == "1":
+        # Do not feed the exclusive-mode distance accumulator either.
+        return
     owner._last_physical_event = time.monotonic()
     # Preserve arrival time: queue latency must not join separate gestures.
     owner._queue(("raw", *raw, owner._last_physical_event))

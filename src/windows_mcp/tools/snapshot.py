@@ -26,7 +26,7 @@ def register(mcp, *, get_desktop, get_analytics):
     global state_tool, screenshot_tool
     @mcp.tool(
         name='Snapshot',
-        description="Take a screenshot and inspect the screen. Keywords: screenshot, screen capture, see screen, observe, look, inspect, UI elements, what's on screen. Captures complete desktop state including: system language, focused/opened windows, interactive elements (buttons, text fields, links, menus with coordinates), and scrollable areas. Set use_vision=True to include screenshot with cursor highlight. Set use_annotation=False to get a clean screenshot without bounding box overlays on UI elements (default: True, draws colored rectangles around detected elements). Set use_ui_tree=False for a faster screenshot-only snapshot when you do not need interactive or scrollable element extraction. Set width_reference_line/height_reference_line to overlay a grid for better spatial reasoning (make sure vision is enabled to use it). Set use_dom=True for browser content to get web page elements instead of browser UI. Set display=[0] or display=[0,1] using zero-based active Windows display indices; omit it to keep the default full-desktop behavior. Set region=[left, top, right, bottom] in virtual-desktop pixel coordinates to capture and inspect only that rectangle instead of the whole screen/display — useful when you already know which area matters and want to save tokens; region takes precedence over display when both are given, and an invalid or out-of-bounds region raises an error rather than silently capturing something else. Set save_path to an absolute file path (or an existing directory for a timestamped name) to also write the returned screenshot as a PNG file; this turns on use_vision and the saved path is reported in the response. Existing files are never overwritten. Use Screenshot instead when visual context is enough; it is much faster.",
+        description="Inspect UI elements. For use_vision or save_path specify window=title or hwnd:number. Only complete application windows are permitted. Optional grid: width_reference_line and height_reference_line.",
         annotations=ToolAnnotations(
             title="Snapshot",
             readOnlyHint=True,
@@ -50,6 +50,7 @@ def register(mcp, *, get_desktop, get_analytics):
         display: list[int] | str | None = None,
         region: list[int] | str | None = None,
         save_path: str | None = None,
+        window: str | None = None,
         ctx: Context = None,
     ):
         try:
@@ -63,7 +64,9 @@ def register(mcp, *, get_desktop, get_analytics):
                 height_reference_line=height_reference_line,
                 display=_as_int_list(display, "display"),
                 region=_as_region(region),
+                window=window,
                 tool_name="Snapshot tool",
+                preserve_native=bool(save_path),
             )
         except Exception as e:
             logger.warning(
@@ -79,7 +82,9 @@ def register(mcp, *, get_desktop, get_analytics):
         saved_path = None
         if save_path:
             try:
-                saved_path = save_screenshot(capture_result["screenshot_bytes"], save_path)
+                saved_path = save_screenshot(
+                    capture_result.get("native_png") or capture_result["screenshot_bytes"], save_path
+                )
             except (OSError, ValueError) as e:
                 return [f"Error saving screenshot: {e}"]
 
@@ -89,13 +94,13 @@ def register(mcp, *, get_desktop, get_analytics):
 
     @mcp.tool(
         name='Screenshot',
-        description="Captures a fast screenshot-first desktop snapshot with cursor position, desktop/window summaries, and an image. This path skips UI tree extraction for speed. Use Snapshot when you need interactive element ids, scrollable regions, or browser DOM extraction. Set display=[0] or display=[0,1] using zero-based active Windows display indices to capture only those monitors. Set region=[left, top, right, bottom] in virtual-desktop pixel coordinates to capture only that rectangle instead of the whole screen/display — useful when you already know which area matters and want to save tokens; region takes precedence over display when both are given, and an invalid or out-of-bounds region raises an error rather than silently capturing something else. Set save_path to an absolute file path (or an existing directory for a timestamped name) to also write the returned image as a PNG file (same pixels as the returned image); the saved path is reported in the response and existing files are never overwritten. Note: the returned image may be downscaled for efficiency, and it starts at the top-left corner of the captured area, not necessarily at screen (0, 0). To get the screen coordinates for mouse actions (Click, Move, etc.), multiply image coordinates by the ratio of original size to displayed size, then add the screen coordinate of image pixel (0, 0) when the response gives one.",
+        description="Capture only the entire specified application window. Use window=title or hwnd:number. No display, region, desktop, or overlays. Optional save_path saves PNG without overwriting. For opt-in external analysis ONLY when authorized, set vision_query and vision_title (exact full title) with window=hwnd:number. This sends the complete window and question to the configured provider and returns untrusted text only, without disk or image output.",
         annotations=ToolAnnotations(
             title="Screenshot",
             readOnlyHint=True,
             destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
         ),
     )
     @with_analytics(get_analytics(), "Screenshot-Tool")
@@ -106,21 +111,34 @@ def register(mcp, *, get_desktop, get_analytics):
         display: list[int] | str | None = None,
         region: list[int] | str | None = None,
         save_path: str | None = None,
+        window: str | None = None,
+        vision_query: str | None = None,
+        vision_title: str | None = None,
         ctx: Context = None,
     ):
+        from windows_mcp.desktop.focus_recovery import observing
+        if vision_query is not None or vision_title is not None:
+            from windows_mcp.vision import observe
+            if (region is not None or display is not None or save_path is not None
+                    or width_reference_line or height_reference_line or _as_bool(use_annotation, "use_annotation")):
+                return "[VISION_ERROR] 仅支持完整软件窗口，不可附加区域、标注或保存路径。"
+            return observe(window, vision_title, vision_query)
         try:
-            capture_result = capture_desktop_state(
-                get_desktop(),
-                use_vision=True,
-                use_dom=False,
-                use_annotation=_as_bool(use_annotation, "use_annotation"),
-                use_ui_tree=False,
-                width_reference_line=width_reference_line,
-                height_reference_line=height_reference_line,
-                display=_as_int_list(display, "display"),
-                region=_as_region(region),
-                tool_name="Screenshot tool",
-            )
+            with observing():
+                capture_result = capture_desktop_state(
+                    get_desktop(),
+                    use_vision=True,
+                    use_dom=False,
+                    use_annotation=_as_bool(use_annotation, "use_annotation"),
+                    use_ui_tree=False,
+                    width_reference_line=width_reference_line,
+                    height_reference_line=height_reference_line,
+                    display=_as_int_list(display, "display"),
+                    region=_as_region(region),
+                    window=window,
+                    tool_name="Screenshot tool",
+                    preserve_native=bool(save_path),
+                )
         except Exception as e:
             logger.warning(
                 "Screenshot failed with display=%s region=%s",
@@ -133,7 +151,9 @@ def register(mcp, *, get_desktop, get_analytics):
         saved_path = None
         if save_path:
             try:
-                saved_path = save_screenshot(capture_result["screenshot_bytes"], save_path)
+                saved_path = save_screenshot(
+                    capture_result.get("native_png") or capture_result["screenshot_bytes"], save_path
+                )
             except (OSError, ValueError) as e:
                 return [f"Error saving screenshot: {e}"]
 

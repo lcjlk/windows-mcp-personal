@@ -15,6 +15,7 @@ import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tests import window_fixture as wf
 from PIL import Image
 
 import windows_mcp.__main__ as main_module
@@ -43,6 +44,7 @@ def _capture(
     monitors: list[Rect],
     *,
     tool: str = "Screenshot",
+    save_path: str | None = None,
     display: list[int] | None = None,
     region: list[int] | None = None,
 ) -> tuple[int, int]:
@@ -76,12 +78,9 @@ def _capture(
     desktop.get_windows = MagicMock(return_value=([], set()))
     desktop.get_active_window = MagicMock(return_value=None)
     desktop.get_cursor_location = MagicMock(return_value=(10, 10))
-    desktop.get_screenshot = lambda capture_rect=None: Image.new(
-        "RGB",
-        (capture_rect.width(), capture_rect.height())
-        if capture_rect
-        else (screen.width, screen.height),
-    )
+    bounds = wf.geometry(monitors, display, region, (left, top, right, bottom))
+    desktop.get_screenshot = lambda capture_target: Image.new(
+        "RGB", (bounds[2]-bounds[0], bounds[3]-bounds[1]))
     monkeypatch.setattr(main_module, "desktop", desktop)
     monkeypatch.setattr(
         "windows_mcp.desktop.service.get_current_desktop", lambda: {"name": "Desktop 1"}
@@ -90,13 +89,22 @@ def _capture(
         "windows_mcp.desktop.service.get_all_desktops", lambda: [{"name": "Desktop 1"}]
     )
 
-    if tool == "Snapshot":
-        result = asyncio.run(
-            main_module.state_tool(use_vision=True, display=display, region=region)
-        )
-    else:
-        result = asyncio.run(main_module.screenshot_tool(display=display, region=region))
+    with wf.bind(bounds):
+        if tool == "Snapshot":
+            result = asyncio.run(main_module.state_tool(use_vision=True, window="Demo", save_path=save_path))
+        else:
+            result = asyncio.run(main_module.screenshot_tool(window="Demo", save_path=save_path))
     return Image.open(io.BytesIO(result[1].data)).size
+
+
+@pytest.mark.parametrize("tool", ["Screenshot", "Snapshot"])
+def test_saved_frame_is_native_while_transport_remains_capped(monkeypatch, tmp_path, tool):
+    monkeypatch.setenv("WINDOWS_MCP_SCREENSHOT_SCALE", "0.75")
+    path = tmp_path / "window.png"
+    assert _capture(monkeypatch, UHD, tool=tool, save_path=str(path)) == (1920, 1080)
+    with Image.open(path) as saved:
+        assert saved.size == (3840, 2160)
+        saved.verify()
 
 
 def _warnings(caplog) -> list[str]:

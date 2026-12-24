@@ -19,10 +19,9 @@ from windows_mcp.tree.views import (
 )
 from PIL import ImageFont, ImageDraw, Image
 from windows_mcp.tree.service import Tree, _excluded_process_names, _window_process_name
-from windows_mcp.desktop import screenshot as screenshot_capture
+from windows_mcp.desktop import window_capture
 from windows_mcp.desktop.control import get_controller
 from windows_mcp.desktop import virtual_pointer as vp
-from windows_mcp.desktop import flash_overlay
 from windows_mcp.infrastructure import safe_get
 from windows_mcp.desktop import control_overlay
 from urllib.parse import urljoin
@@ -73,6 +72,8 @@ _KEY_ALIASES = {
     "semicolon": ";",
     "slash": "/",
     "backslash": "\\",
+    "pgup": "pageup",
+    "pgdn": "pagedown",
     "grave": "`",
     "backtick": "`",
     "bracketleft": "[",
@@ -238,6 +239,8 @@ class Desktop:
         region: list[int] | tuple[int, ...] | None = None,
         max_image_size: Size | None = None,
         update_labels: bool = False,
+        capture_target: window_capture.Target | None = None,
+        native_png: io.BytesIO | None = None,
     ) -> DesktopState:
         use_annotation = use_annotation is True or (
             isinstance(use_annotation, str) and use_annotation.lower() == "true"
@@ -266,7 +269,13 @@ class Desktop:
         state_build_ms = 0.0
         displays = self.get_displays()
         available_displays = [self._display_to_view(display) for display in displays]
-        region_rect = self.parse_region_selection(region)
+        if use_vision:
+            if region is not None or display_indices is not None or capture_target is None:
+                raise ValueError("[WINDOW_ONLY] 必须指定完整软件窗口，禁止局部或显示器截图。")
+            left, top, right, bottom = capture_target.rect
+            region_rect = uia.Rect(left=left, top=top, right=right, bottom=bottom)
+        else:
+            region_rect = self.parse_region_selection(region)
         capture_rect = (
             region_rect
             if region_rect is not None
@@ -331,6 +340,14 @@ class Desktop:
                     for window in windows
                     if self._filter_window_to_region(window, screenshot_region) is not None
                 )
+            if use_vision:
+                # Snapshot must not label another application over the target.
+                bound = capture_target.key[0]
+                tree_active_window_handle = bound
+                other_windows_handles.clear()
+                if active_window_handle != bound:
+                    active_window = None
+                windows = [w for w in windows if w.handle == bound]
             # controls_handles is in z-order, front first. Keep that order: the tree walks the
             # windows in the order given and skips the rest once the element limit is reached.
             z_order = {handle: index for index, handle in enumerate(controls_handles)}
@@ -374,7 +391,7 @@ class Desktop:
         # Desktop queries and UI tree traversal can be slow. Sample the cursor
         # afterwards to keep the metadata and annotation close to capture time.
         cursor_position = self.get_cursor_location()
-        if screenshot_region and not self._point_in_region(cursor_position, screenshot_region):
+        if screenshot_region and cursor_position is not None and not self._point_in_region(cursor_position, screenshot_region):
             cursor_position = None
 
         if profile_enabled:
@@ -388,12 +405,12 @@ class Desktop:
                 nodes = tree_state.interactive_nodes
                 screenshot = self.get_annotated_screenshot(
                     nodes=nodes,
-                    cursor_pos=cursor_position,
+                    cursor_pos=None,
                     grid_lines=grid_lines,
-                    capture_rect=capture_rect,
+                    capture_target=capture_target,
                 )
             else:
-                screenshot = self.get_screenshot(capture_rect=capture_rect)
+                screenshot = self.get_screenshot(capture_target=capture_target)
                 if grid_lines:
                     # use_annotation=False leaves out the element boxes, not a requested grid.
                     screenshot = screenshot.copy()
@@ -420,6 +437,10 @@ class Desktop:
 
             applied_scale = scale
             if scale != 1.0:
+                # Preserve this same verified window frame, before the transport
+                # cap. Do not capture twice or keep the native frame in state.
+                if native_png is not None:
+                    screenshot.save(native_png, format="PNG", compress_level=2)
                 screenshot = screenshot.resize(
                     (
                         max(1, int(screenshot.width * scale)),
@@ -1560,8 +1581,14 @@ class Desktop:
 
     def shortcut(self, shortcut: str):
         vks = _shortcut_to_vks(shortcut)
-        if vp.enabled():
+        virtual = vp.enabled()
+        if virtual:
             vp.check_buttons()
+        # Only accelerate unmodified navigation. Keep full key spacing for
+        # commands, text, modifiers and dialogs.
+        spacing = .009 if virtual and shortcut.lower() in {
+            "left", "right", "up", "down", "home", "end"
+        } else .02
         owner = get_controller()
         owner.checkpoint_current()
         held: list[int] = []
@@ -1572,9 +1599,9 @@ class Desktop:
                 held.append(vk)
                 sleep(0.02)
             _send_shortcut_vk(vks[-1], True)
-            sleep(0.02)
+            sleep(spacing)
             _send_shortcut_vk(vks[-1], False)
-            sleep(0.02)
+            sleep(spacing)
         except Exception as error:
             failure = error
         finally:
@@ -1995,23 +2022,11 @@ class Desktop:
             bottom=max(rect.bottom for rect in selected_rects),
         )
 
-    def get_screenshot(self, capture_rect: uia.Rect | None = None) -> Image.Image:
-        # The persistent AI indicator is hidden and acknowledged before any
-        # screenshot backend reads pixels. Physical input is released first so
-        # a stalled capture cannot leave the user blocked by an invisible AI.
-        controller = get_controller()
-        capture_generation = controller.pause_for_capture()
-        restored = False
-        try:
-            with control_overlay.suspend_for_capture():
-                if not flash_overlay.cancel_active_flash():
-                    raise RuntimeError("Previous screenshot flash did not close before capture")
-                image, used_backend = screenshot_capture.capture(capture_rect)
-                self._last_screenshot_backend = used_backend
-            restored = True
-        finally:
-            controller.resume_after_capture(capture_generation, restored=restored)
-        flash_overlay.show_capture_flash(capture_rect)
+    def get_screenshot(self, *, capture_target=None) -> Image.Image:
+        # PrintWindow draws only this HWND; no indicator suspension or
+        # temporary control disarm is needed, even while the user clicks.
+        image = window_capture.capture(capture_target)
+        self._last_screenshot_backend = "PrintWindow"
         return image
 
     @staticmethod
@@ -2032,9 +2047,11 @@ class Desktop:
         nodes: list[TreeElementNode],
         cursor_pos: tuple[int, int] | None = None,
         grid_lines: tuple[int, int] | None = None,
-        capture_rect: uia.Rect | None = None,
+        capture_target: window_capture.Target | None = None,
     ) -> Image.Image:
-        screenshot = self.get_screenshot(capture_rect=capture_rect)
+        screenshot = self.get_screenshot(capture_target=capture_target)
+        left, top, right, bottom = capture_target.rect
+        capture_rect = uia.Rect(left=left, top=top, right=right, bottom=bottom)
         annotated_screenshot = screenshot.copy()
         draw = ImageDraw.Draw(annotated_screenshot)
         image_width, image_height = annotated_screenshot.size

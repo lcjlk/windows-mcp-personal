@@ -16,6 +16,7 @@ from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import pytest
+from tests import window_fixture as wf
 from fastmcp.utilities.types import Image as ToolImage
 from PIL import Image
 
@@ -140,7 +141,7 @@ def desktop(monkeypatch: pytest.MonkeyPatch) -> Desktop:
     instance.get_active_window = MagicMock(return_value=None)
     instance.get_cursor_location = MagicMock(return_value=(960, 540))
     instance.get_screenshot = MagicMock(
-        side_effect=lambda capture_rect=None: Image.new("RGB", (SCREEN.width, SCREEN.height))
+        side_effect=lambda capture_target: Image.new("RGB", (SCREEN.width, SCREEN.height))
     )
     instance.click = MagicMock(return_value="")
     monkeypatch.setattr(f"{SERVICE}.get_current_desktop", lambda: {"name": "Desktop 1"})
@@ -174,7 +175,8 @@ def test_capture_without_ui_tree_keeps_the_labels(
     snapshot = asyncio.run(tools["Snapshot"]())
     assert '[#1] (530,350) button "Cancel"' in snapshot[0]
 
-    asyncio.run(tools[tool](**arguments))
+    with wf.bind((0,0,1920,1080)):
+        asyncio.run(tools[tool](window="Demo", **arguments))
 
     assert asyncio.run(tools["Click"](label=1)) == "Single left clicked at (530,350)."
     desktop.click.assert_called_once_with(loc=[530, 350], button="left", clicks=1)
@@ -186,7 +188,8 @@ def test_screenshot_still_returns_its_own_capture(
     desktop.tree.get_state.side_effect = [NOTEPAD_TREE]
     asyncio.run(tools["Snapshot"]())
 
-    screenshot = asyncio.run(tools["Screenshot"]())
+    with wf.bind((0,0,1920,1080)):
+        screenshot = asyncio.run(tools["Screenshot"](window="Demo"))
 
     assert isinstance(screenshot[-1], ToolImage)
 

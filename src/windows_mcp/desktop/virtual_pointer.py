@@ -58,8 +58,13 @@ def _recheck(point):
 
 
 def _pattern(control, kind):
-    getter = getattr(control, "Get" + kind + "Pattern", None)
-    return getter() if getter else None
+    try:
+        getter = getattr(control, "Get" + kind + "Pattern", None)
+        return getter() if getter else None
+    except (AttributeError, OSError, ctypes.COMError):
+        # Querying support is safe to retry with another pattern. An actual
+        # Invoke/Select/Toggle must never be attempted twice.
+        return None
 
 
 def runtime_key(control):
@@ -115,8 +120,33 @@ def locate_cached(target, dx=0, dy=0):
     if hwnd != win32gui.GetForegroundWindow() or not target["enabled"]:
         raise Unavailable("缓存目标不可用，请刷新 WindowState")
     point = target["x"] + dx, target["y"] + dy
-    if _hit(point, target) is not None:
-        return point
+    def locate_in_row(point, bounds):
+        # Explorer detail rows can span the whole list, including empty columns.
+        # Try the name/icon area only for the identical runtime id. Never click to probe.
+        points = [point]
+        if (bounds and not dx and not dy and target["type"] in ("ListItem", "DataItem")
+                and target["key"].startswith("rid:")):
+            left, top, right, bottom = bounds
+            points.extend((left + offset, point[1]) for offset in (56, 24, 110)
+                          if left + offset < right and top <= point[1] < bottom)
+        if (bounds and not dx and not dy and target["type"] in ("Button", "RadioButton", "SplitButton")
+                and target["key"].startswith("rid:")):
+            left, top, right, bottom = bounds
+            points.extend((left + (right-left)*i//4, (top+bottom)//2) for i in (1, 3))
+        for probe in points:
+            try:
+                if _hit(probe, target) is not None:
+                    return probe
+            except Unavailable:
+                check_buttons()
+                if (win32gui.GetForegroundWindow() != hwnd or len(points) == 1
+                        or target["type"] not in ("Button", "RadioButton", "SplitButton")):
+                    raise
+        return None
+
+    hit = locate_in_row(point, target.get("bounds"))
+    if hit is not None:
+        return hit
     if target["key"].startswith("rid:"):
         stack = [(uia.ControlFromHandle(hwnd), 0)]
         for _ in range(500):
@@ -133,19 +163,31 @@ def locate_cached(target, dx=0, dy=0):
                 if r.right <= r.left or r.bottom <= r.top:
                     break
                 point = (int(r.left + r.right) // 2 + dx, int(r.top + r.bottom) // 2 + dy)
-                if _hit(point, target) is not None:
-                    return point
+                hit = locate_in_row(point, (r.left, r.top, r.right, r.bottom))
+                if hit is not None:
+                    return hit
                 break
             if depth < 9:
                 stack.extend((c, depth + 1) for c in reversed(ctrl.GetChildren()[:60]))
     raise Unavailable("目标已变化或被遮挡，未点击，请刷新 WindowState")
 
 
+def confirmed(point):
+    activity.pointer(*point, clicked=True)
+
+
 def click(point, button, clicks, *, target=None):
+    action = _click(point, button, clicks, target=target)
+    activity.count("virtual_double_clicks" if clicks == 2 else "virtual_clicks")
+    confirmed(point)
+    return action
+
+
+def _click(point, button, clicks, *, target=None):
     if clicks == 0:
         raise Unavailable("无法模拟系统悬停，可用 Move 标记位置")
-    if clicks != 1 or button != "left":
-        raise Unavailable("仅支持控件左键单击")
+    if clicks not in (1, 2) or button != "left":
+        raise Unavailable("仅支持左键单击或列表项双击")
     if target is None:
         control = _control(point)
     else:
@@ -155,20 +197,66 @@ def click(point, button, clicks, *, target=None):
         parent = control.GetParentControl()
         if (parent is not None and parent.IsEnabled and parent.ControlTypeName in
                 ("ButtonControl", "CheckBoxControl", "RadioButtonControl", "TabItemControl",
-                 "HyperlinkControl", "MenuItemControl")):
+                 "HyperlinkControl", "MenuItemControl", "SplitButtonControl")):
             control = parent
+    if clicks == 2:
+        # Invoke the default action once, never synthesize two button presses.
+        if control.ControlTypeName in ("TextControl", "ImageControl"):
+            control = control.GetParentControl()
+        if (not control or not control.IsEnabled or control.IsOffscreen
+                or control.ControlTypeName not in ("ListItemControl", "DataItemControl")):
+            raise Unavailable("虚拟双击仅允许可见列表项或数据项")
+        rid = runtime_key(control)
+        pattern = _pattern(control, "Invoke")
+        if not rid or pattern is None:
+            raise Unavailable("缺少稳定标识或默认打开操作，未双击")
+        from windows_mcp.desktop.excel_guard import guard_explorer_open
+        guard_explorer_open(_position[1], control.Name)
+        verified_hit(point, dict(hwnd=_position[1], type=control.ControlTypeName[:-7],
+                                 key=rid, name=(control.Name or "").strip()))
+        from windows_mcp.desktop.control import get_controller
+        get_controller().checkpoint_current()
+        _recheck(point)
+        if not pattern.Invoke(waitTime=0):
+            raise Unavailable("未确认打开结果，请检查窗口，勿重试")
+        return "DoubleClick(Invoke)"
     if control.ControlTypeName == "EditControl":
         _recheck(point)
         if not control.SetFocus():
             raise Unavailable("输入框无法获得焦点")
         return "focus"
-    for kind, action in (("Invoke", "Invoke"), ("SelectionItem", "Select"), ("Toggle", "Toggle")):
+    actions = (("Invoke", "Invoke"), ("SelectionItem", "Select"), ("Toggle", "Toggle"))
+    if control.ControlTypeName == "RadioButtonControl":
+        actions = (actions[1], actions[0])
+    for kind, action in actions:
         pattern = _pattern(control, kind)
         if pattern is not None:
+            from windows_mcp.desktop.control import get_controller
+            get_controller().checkpoint_current()
             _recheck(point)
-            if not getattr(pattern, action)(waitTime=0):
+            try:
+                ok = getattr(pattern, action)(waitTime=0)
+            except (AttributeError, OSError, ctypes.COMError):
+                raise Unavailable("已请求控件操作，结果未知，请核对状态，勿重放") from None
+            if not ok:
                 raise Unavailable("控件未确认操作结果，请先核对状态")
             return action
+    # Office exposes some ribbon items only via ExpandCollapse or MSAA.
+    # No fallback after dispatch: a provider can act even when returning failure.
+    if control.ControlTypeName in ("SplitButtonControl", "MenuItemControl", "ButtonControl",
+                                   "TabItemControl", "ComboBoxControl", "RadioButtonControl") and not control.IsOffscreen:
+        expand = _pattern(control, "ExpandCollapse")
+        if expand and expand.ExpandCollapseState == 0:
+            _recheck(point)
+            if not expand.Expand(waitTime=0):
+                raise Unavailable("展开未获确认，请核对状态")
+            return "Expand"
+        legacy = _pattern(control, "LegacyIAccessible")
+        if legacy and legacy.DefaultAction and runtime_key(control):
+            _recheck(point)
+            if not legacy.DoDefaultAction(waitTime=0):
+                raise Unavailable("默认动作未获确认，请核对状态")
+            return "LegacyDefault"
     raise Unavailable("控件不支持原生单击，可尝试键盘导航")
 
 

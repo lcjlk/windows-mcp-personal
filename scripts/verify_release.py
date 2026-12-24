@@ -16,10 +16,14 @@ CREDITS = ("Jeomon George", "MythrynOS", "yinkaisheng")
 SECRET = re.compile(
     rb"github_pat_[\w]{40,}|gh[pousr]_[\w]{30,}|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----"
     rb"|AKIA[A-Z0-9]{16}|sk-[\w-]{35,}|AIza[\w-]{35}|xox[baprs]-[\w-]{20,}"
+    rb"|(?i:\bms-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b)"
     rb"""|(?i:(?:password|api_key|access_token)\s*[:=]\s*['"][a-z0-9_+/=-]{24,}['"])"""
 )
 LOCAL = re.compile(rb"(?i)(?:[A-Z]:/+Users/+|/(?:home|Users)/+)([^/\r\n]+)|[A-Z]:/+chatgpt gzq/")
 VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)")
+VISION_FILES = {
+    "src/windows_mcp/vision.py", "Setup-Vision.cmd", "custom/setup-vision.ps1", "COOPERATIVE.md",
+}
 
 
 def check_file(name, data):
@@ -29,7 +33,11 @@ def check_file(name, data):
             x.lower().startswith(("client-config", ".venv", ".git/")) or x.lower() == ".git"
             for x in path.parts
         )
-        or path.name.lower() in ("settings.local.json", ".env")
+        or path.name.lower() in (
+            "settings.local.json", ".env", "vision.toml", "pointer-proof.png", "cooperative-preview.png"
+        )
+        or path.name.lower().startswith("vision.toml.")
+        or re.fullmatch(r"Windows-MCP-r\d+-验收\.md", path.name, re.I)
         or (path.name.startswith(".env.") and path.name != ".env.example")
         or path.suffix.lower() in {".pem", ".key", ".pfx", ".p12", ".bak", ".log"}
     ):
@@ -80,6 +88,8 @@ def main():
             files[name] = data
         proc.stdin.close()
     required = {*LICENSES, "NOTICE.md", "README.md", "VERSION", "SECURITY.md", "Install.cmd"}
+    if VISION_FILES.intersection(files):
+        required.update(VISION_FILES)
     if required - files.keys():
         raise ValueError("Required files missing")
     if args.dist:
@@ -95,7 +105,7 @@ def main():
                     raise ValueError("Invalid path or duplicate file in archive")
                 data = package.read(item)
                 expected = files.get(name) if name != "COMMIT.txt" else (head + "\n").encode()
-                if name == "Install.cmd":
+                if name.endswith(".cmd") and expected is not None:
                     expected = expected.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
                 if data != expected:
                     raise ValueError(f"Archive differs from commit: {name}")
