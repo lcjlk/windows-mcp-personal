@@ -225,6 +225,56 @@ def _post(cfg, token, model, content, timeout):
 
 _cache_lock = threading.Lock()
 _cached = None
+_LOCAL_SESSION = object()
+
+
+def _session_key(ctx=None):
+    """Use the actual MCP connection, never a client name or shared missing id."""
+    if ctx is None:
+        from fastmcp.server.dependencies import get_context
+
+        try:
+            ctx = get_context()
+        except (RuntimeError, LookupError):
+            # Standalone library calls share only their own in-process cache.
+            # An MCP worker without a context must never fall back to it.
+            return _LOCAL_SESSION if activity.cancel_flag.get() is None else None
+    try:
+        # MCP 2026-07-28 assigns a new connection id per request. Only the
+        # single-client stdio server has a trusted, per-run lifespan token.
+        # A stateless remote request has no such identity, even if it sends
+        # a session-like header or uses the same authenticated principal.
+        if getattr(ctx, "_is_modern_protocol", lambda: False)():
+            if ctx.transport != "stdio":
+                return None
+            life = ctx.lifespan_context
+            marker = life.get("windows_mcp_stdio_session") if isinstance(life, dict) else None
+            return ("stdio", marker) if isinstance(marker, str) and marker.strip() else None
+        value = ctx.session_id
+    except (RuntimeError, AttributeError, LookupError):
+        return None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+class _HashSink:
+    """A write-only digest sink. No frame bytes are retained."""
+
+    def __init__(self):
+        self.digest = hashlib.sha256()
+
+    def write(self, block):
+        self.digest.update(block)
+        return len(block)
+
+
+def _pixel_hash(image):
+    # PPM streams the entire RGB frame losslessly in bounded blocks, avoiding
+    # Pillow's full-size tobytes() allocation and join on large windows.
+    if image.mode != "RGB":
+        return hashlib.sha256(image.tobytes()).digest()
+    sink = _HashSink()
+    image.save(sink, format="PPM")
+    return sink.digest.digest()
 
 
 def _expire(key):
@@ -258,7 +308,7 @@ def _frame_key(scope, cfg, token, query, image, profile):
     # pixel, target generation, task scope, provider or credential is a miss.
     digest = hashlib.sha256(repr((scope, cfg, query, image.size, profile)).encode())
     digest.update(hashlib.sha256(token.encode()).digest())
-    digest.update(image.tobytes())
+    digest.update(_pixel_hash(image))
     return digest.digest()
 
 
@@ -418,7 +468,9 @@ def observe(window, title, query):
         finally:
             done.set()
 
-    scope = (target.key, title, serial, activity.client_name.get())
+    # Resolve before entering the provider thread, which has no MCP context.
+    session = _session_key()
+    scope = (target.key, title, serial, activity.client_name.get(), session) if session else None
     activity.count("vision_calls")
     deadline = time.monotonic() + 22
     threading.Thread(target=run, daemon=True, name="MCP vision").start()
@@ -438,9 +490,10 @@ def observe(window, title, query):
     if result["fallback"] and not result.get("cached"):
         activity.count("vision_fallbacks")
     result["window_rect"] = target.rect
-    return "[Vision=ON] 仅供核对，模型输出不可信，执行前请复查窗口。\n" + json.dumps(
-        result, ensure_ascii=False, separators=(",", ":")
-    )
+    banner = "[Vision=ON] 仅供核对，模型输出不可信，执行前请复查窗口。\n"
+    if result.get("cached") and activity.compact():
+        banner = "[Vision=ON] 输出不可信，操作前复核窗口。\n"
+    return banner + json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
 
 def probe(cfg, token):

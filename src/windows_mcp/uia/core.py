@@ -2147,7 +2147,21 @@ def GetClipboardText() -> str:
     return ""
 
 
-def SetClipboardText(text: str, *, expected_sequence: int | None = None) -> bool:
+def _tag_transient_text() -> None:
+    """Opt only this temporary item out of Windows history and cloud sync.
+
+    Called while the clipboard is open after CF_UNICODETEXT succeeded. The
+    marker is best effort, never part of the user's restored snapshot.
+    """
+    user, kernel = ctypes.windll.user32, ctypes.windll.kernel32
+    fmt = user.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+    if fmt:
+        marker = kernel.GlobalAlloc(0x42, 4)  # GMEM_MOVEABLE | GMEM_ZEROINIT
+        if marker and not user.SetClipboardData(ctypes.c_uint(fmt), ctypes.c_void_p(marker)):
+            kernel.GlobalFree(ctypes.c_void_p(marker))
+
+
+def SetClipboardText(text: str, *, expected_sequence: int | None = None, transient: bool = False) -> bool:
     """
     Return bool, True if succeed otherwise False.
     """
@@ -2179,6 +2193,8 @@ def SetClipboardText(text: str, *, expected_sequence: int | None = None) -> bool
                     ctypes.c_void_p(hClipboardData),
                 ):
                     ret = True
+                    if transient:
+                        _tag_transient_text()
                 else:
                     ctypes.windll.kernel32.GlobalFree(ctypes.c_void_p(hClipboardData))
             finally:

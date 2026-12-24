@@ -16,13 +16,34 @@
 
 用 ControlStatus 核对 enabled、cooperative 均为 true，pointer_mode 为 virtual。任务结束调用 ControlStatus(release=true)。接管或实体 Esc 后停止，禁止重放。
 
-## r9 操作和诊断
+## r10 操作和诊断
+
+### Excel 粘贴
+
+- 默认逐格回读。临时网格文本会尽量加上 [Windows 剪贴板排除标记](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats)，避免进入系统剪贴板历史和云同步。它不阻止第三方程序读取当前剪贴板，不改动原快照或系统设置。先核对窗口、工作表、单元格和原值。若在派发前遇到短暂剪贴板读锁，松开 Ctrl 再复核。只在确认从未发送 V 且剪贴板序号、原值和用户输入未变化时继续。一旦派发，不再重试快捷键。
+- 公式原文优先取自单元格。若 Excel 只提供公式标记，插件只对当前活动起点核对同一窗口可见公式栏，成功时回执包含 `formula_exact` 和 `bar`。多格粘贴不会借用其他格的原文。公式栏隐藏、编辑器拥有焦点或原文不同都不能通过严格核验。需要核算结果时同时提供 `expected_results`。
+- 若图表和网格同时存在，写入前检查选区和原值，写入后再次获取当前网格。只有同一进程的临时前台变化允许在核验期限内只读观察，默认 1.5 秒，仅识别到同一 Excel 进程的非模态 Net UI Tool Window 时可延至总计 2.5 秒。指定 verify_timeout 时不会延长。重新取得前台后必须重新取证。
+- `EXCEL_PASTE_REJECTED` 表示已识别 Excel 的明确拒绝。`EXCEL_PASTE_PROMPT` 表示区域大小不符，需要人工判断。两者均保留弹窗，携带 `DISPATCHED_ONCE`。收到这些标记或未确认回执时先检查窗口，不要重新派发。
+
+### 协作和回执
+
+- 同窗口的移动不触发接管。切窗后先等足 3 秒共享输入静默。若能确认剩余活动仅为鼠标移动，且指针已静止至少 350 毫秒，可以恢复已核验的原窗口。持续移动、按住按键、身份不符或事件来源不明均不能走这条恢复路径。正常 8 秒自动返回仍须满足系统空闲条件。
+- `ControlStatus(details=true)` 可查看最近输入类型的时间、等待原因、尝试激活时点和激活耗时。没有记录具体键值、坐标和单元格内容。精简状态在累计统计与本次任务统计相同且没有异常时标明 `metrics_match_task=true`，完整数字可从 `task.metrics` 读取。释放时始终提供完整累计诊断。与 r9 一样，单任务中未出现且累计为零的部分事件不重复列出。
+- 精简 Batch 保留核验等级和失败位置。至少五条同类等距成功回执可合并成编号范围，如 `#1-10` 或 `#2-38/4`（从 2 到 38，间隔 4）。显式指定 `hwnd:` 的切换在确认前台后缩短默认停顿，指定的 `wait_after` 仍然生效。
+- 窗口树、相同帧和视觉结果仅在同一有效会话复用。独立的 stdio 服务生命周期、HTTP 会话和不明身份不会共享缓存。精简模式不更改截图范围、清晰度或模型观察结果。虚拟指针使用独立轻量进程，协作模式不会为它额外加载进度面板依赖。
+
+### 独立实机复测
+
+使用独立测试桌面并保持其他窗口空闲。运行 `tests/manual_excel_r9.py --stress` 检查 100 次双格粘贴，`--strict-series` 对照公式原文和计算结果。无参数时覆盖多格、负例和 6 张图表。均只使用独立的临时工作簿。运行 `tests/manual_alt_tab_r10.py --installed` 前先取得用户配合，留出空闲时间，跟随 A、B 窗口提示。此项仅等待实体输入，实体 Esc 后停止。其他实机入口可使用 TEST_BUILD 指定待验版本。
+
+## r9 保留功能
+
 
 - 协作模式默认采用方案 A，WINDOWS_MCP_WAIT_MODE=intervention。用户切窗后，已满足的 3 秒安静时间计入同一次焦点恢复。轮询、持续输入、按住不放、恢复失败都不会刷新 15 秒。设置 WINDOWS_MCP_WAIT_MODE=batch 可恢复 r8 的整批累计预算。仅明确指定的 switch 或 ensure_window 可在验证本进程快捷键的松开事件后省去重复等待，自动返回仍核验真实空闲。
 - 绑定唯一窗口并用 expected_sheet、expected_cell 和 expected_before 指定粘贴起点。选区超出写入区域时先定位单个起点。派发前验证剪贴板和原值，派发后仅回读。DISPATCHED_ONCE 表示可能已写入，先检查结果，禁止重放。verified=grid:N,linked 表示已在同一原生网格中从目标表的已选中单元格完成回读。真实图表焦点仍需用 exit_chart。formula_presence 只代表公式标记和结果变化，原文核验须用 strict_formulas=true。
 - 资源管理器内先按 Ctrl+Shift+N 或 F2，再用 {"op":"rename_item","rename_from":"新建文件夹","text":"经营数据"}。只接受同一窗口的单选编辑框，先核对原名和新文本，再提交一次并验证选中项。重名冲突或确认弹窗会停止操作。
 - 顶部只有一个进度提示，虚拟指针随 DPI 调整，单击和双击有独立波纹，闲置 1.5 秒淡出。只允许完整软件窗口截图。WindowState 显式设置 diff=true 并请求附图时，30 秒内同一会话、同一窗口、位置和像素均不变才省图。diff=false 强制全量。Screenshot 和保存原图不受影响。
-- 虚拟模式默认精简回执，WINDOWS_MCP_COMPACT=0 关闭。Batch(details=true) 返回每步信息，ControlStatus(details=true) 返回完整计数和最近 64 个事件，默认显示最近 3 个事件。guard_stops、dispatched_unconfirmed、faults 分列保护拦截、已发未确认和故障。issues 包含预期的保护测试。
+- 虚拟模式默认精简回执，WINDOWS_MCP_COMPACT=0 关闭。Batch(details=true) 返回每步信息，ControlStatus(details=true) 返回完整计数和最近 64 个事件，默认显示最近 3 个事件。guard_stops、dispatched_unconfirmed、confirmed_rejections、faults 分列保护拦截、已发未确认、明确拒绝和故障。issues 包含预期的保护测试。
 - request_utf8_bytes 统计参数紧凑 JSON，response_utf8_bytes 统计文本内容，查询本身的响应从下一次可见。text_tokens_estimate 按两者字节和除以 3 向上取整估算，不含工具目录、协议、图片和推理。image_bytes 统计实际图片字节。vision_total_tokens 只记录服务商明确报告的用量。
 - 视觉仍需用户授权外发。仅显式传入目标句柄、精确标题和问题才分析完整软件窗口。默认对小字、表格和图表保留高精度，WINDOWS_MCP_VISION_DETAIL=high 可强制高精度。相同目标、原始像素、问题及配置的结果仅在进程内短暂复用。WINDOWS_MCP_VISION_CACHE_SECONDS 默认 8，范围 0–30，设 0 禁用。令牌和图像不写入日志或仓库。
 
@@ -109,7 +130,7 @@ await_window 仅等待同进程、同权限、精确标题且稳定的前台窗�
 
 Screenshot、Snapshot 的图像模式、WindowState 的附图和 Batch 的后置截图必须传入 window，例如 "hwnd:12345" 或唯一窗口标题。不能使用 region 或 display 截图。遇到同名窗口先读 WindowState 返回的候选句柄，再按 HWND 绑定。切换对话框后应指定该对话框。截图只绘制一个顶层窗口，不包含其他弹窗、进度提示、虚拟指针或桌面。未绑定、被最小化、窗口变化、黑帧或绘制失败时不输出截图。OCR 读取完整窗口，只对识别结果做区域过滤。
 
-ControlStatus 的 build 为 coop-3.15.8-r9，capture_policy 为 explicit_full_window_only。notice.visible 表示提示条实际可见的窗口数量。timing 中的 takeover_idle_seconds 为用户退出操控后的空闲门槛，与 auto_return_seconds 分开。events 仅保留最近 64 项计时记录，不保存输入文字。
+ControlStatus 的 build 为 coop-3.15.8-r10，capture_policy 为 explicit_full_window_only。notice.visible 表示提示条实际可见的窗口数量。timing 中的 takeover_idle_seconds 为用户退出操控后的空闲门槛，与 auto_return_seconds 分开。events 仅保留最近 64 项计时记录，不保存输入文字。
 
 metrics 是本服务进程内的累计值，重启清零。基准测试可取前后两次差值。calls 按 MCP 入口计数，包含本次 ControlStatus、前置拒绝和执行失败。status_calls 是其中的状态查询次数。batches 和 images 统计 Batch 调用和实际返回图片数。issues 包含异常、保护拦截、批次暂停或中止等，需用回执区分预期测试。tool_ms 为包装器内的累积耗时，未包含对话等待和控制状态查询。resumes、timeouts、restores、parent_returns 分别统计等待恢复、等待预算耗尽、最小化恢复和已确认的父窗口返回。virtual_clicks、virtual_double_clicks 统计虚拟指针调用成功次数，业务效果仍须核验。计数器不保存输入内容或图像。
 

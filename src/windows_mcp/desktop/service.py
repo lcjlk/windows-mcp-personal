@@ -1581,14 +1581,15 @@ class Desktop:
             owner.record_step_current()
             sleep(0.003)
 
-    def shortcut(self, shortcut: str):
+    def shortcut(self, shortcut: str, *, grid_preflight=None):
         vks = _shortcut_to_vks(shortcut)
         virtual = vp.enabled()
         if virtual:
             vp.check_buttons()
-        # Only accelerate unmodified navigation. Keep full key spacing for
-        # commands, text, modifiers and dialogs.
-        spacing = .009 if virtual and shortcut.lower() in {
+        # The bounded Excel paste route has its own focus/clipboard barrier
+        # just before V. Standalone commands and dialogs keep normal timing.
+        fast_grid = virtual and grid_preflight is not None and shortcut.lower() == "ctrl+v"
+        spacing = .009 if fast_grid or virtual and shortcut.lower() in {
             "left", "right", "up", "down", "home", "end"
         } else .02
         owner = get_controller()
@@ -1599,11 +1600,13 @@ class Desktop:
             for vk in vks[:-1]:
                 _send_shortcut_vk(vk, True)
                 held.append(vk)
-                sleep(0.02)
-            _send_shortcut_vk(vks[-1], True)
-            sleep(spacing)
-            _send_shortcut_vk(vks[-1], False)
-            sleep(spacing)
+                sleep(.012 if fast_grid else .02)
+            deferred = fast_grid and grid_preflight() is False
+            if not deferred:
+                _send_shortcut_vk(vks[-1], True)
+                sleep(.012 if fast_grid else spacing)
+                _send_shortcut_vk(vks[-1], False)
+                sleep(spacing)
         except Exception as error:
             failure = error
         finally:
@@ -1614,11 +1617,14 @@ class Desktop:
             for vk in reversed(held):
                 try:
                     _send_shortcut_vk(vk, False)
-                    sleep(0.02)
+                    sleep(.009 if fast_grid else .02)
                 except Exception as error:
                     failure = failure or error
         if failure is not None:
             raise failure
+        if deferred:
+            # No V was sent. Even a failed Ctrl release must prevent retry.
+            return False
         owner.record_step_current()
 
     def multi_select(self, press_ctrl: bool | str = False, locs: list[tuple[int, int]] = []):

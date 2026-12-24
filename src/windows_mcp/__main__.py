@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from uuid import uuid4
 from windows_mcp.config import enable_debug, is_debug
 from windows_mcp.infrastructure.config import (
     ControlConfig,
@@ -402,7 +403,9 @@ def _build_mcp() -> FastMCP:
             if controller.enabled:
                 notifier.start()
             logger.debug("Server started, entering main loop")
-            yield
+            # A stdio server serves a single peer for this lifespan. New MCP
+            # protocol versions may rotate their session ID on each request.
+            yield {"windows_mcp_stdio_session": uuid4().hex}
         finally:
             await notifier.close()
             try:

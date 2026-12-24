@@ -54,7 +54,7 @@ async def main():
                 info["build"], info["cooperative"], info["pointer_mode"], info["vision"], flush=True
             )
             assert (
-                info["build"].endswith("r9") and info["state"] == "ready"
+                info["build"].endswith(os.getenv("TEST_BUILD", "r10")) and info["state"] == "ready"
                 and info["cooperative"]
                 and info["pointer_mode"] == "virtual"
             )

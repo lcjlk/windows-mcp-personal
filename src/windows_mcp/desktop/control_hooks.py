@@ -51,6 +51,7 @@ def physical_mouse(owner: Any, code: int, wparam: int, lparam: int) -> int:
         data = ctypes.cast(lparam, ctypes.POINTER(_MouseHookData)).contents
         point = (int(data.pt.x), int(data.pt.y))
         if data.flags & 1:  # LL mouse injection flags.
+            owner._nonmotion_at = time.monotonic()
             # Keep the cursor baseline on the AI's own pointer so the stationary
             # repeats that follow an AI move are not read as user movement.
             owner._last_point = point
@@ -65,10 +66,18 @@ def physical_mouse(owner: Any, code: int, wparam: int, lparam: int) -> int:
             active = active or point != owner._last_point
         owner._last_point = point
         pause = shared and owner._state == "ai"
+        if wparam == 0x200:
+            if pause and not data.flags and not owner._rotating:
+                stamp = owner._last_other_input
+                owner._shared_times["move"] = stamp
+                owner._motion_ack = (int(data.time), owner._generation, stamp)
+            else:
+                owner._nonmotion_at = time.monotonic()
         if active:
             if pause:
                 owner.shared_input_kind = ("button_down" if button[1] else "button_up") if button else "wheel"
                 owner.shared_input_at = time.monotonic()
+                owner._shared_times["button" if button else "wheel"] = owner.shared_input_at
             else:
                 owner._last_physical_event = time.monotonic()
         if button:
@@ -112,6 +121,7 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
         if pause:
             owner.shared_input_kind = "key_down" if down else "key_up"
             owner.shared_input_at = time.monotonic()
+            owner._shared_times["key"] = owner.shared_input_at
         else:
             owner._last_physical_event = time.monotonic()
         # Japanese NLS mode keys report the active input mode and the Korean Hangul/Hanja
@@ -176,6 +186,9 @@ def raw_input(owner: Any, lparam: int) -> None:
         return  # A zero-delta report is device chatter, not user activity.
     if os.getenv("WINDOWS_MCP_COOPERATIVE") == "1":
         # Do not feed the exclusive-mode distance accumulator either.
+        owner._raw_motion_at = time.monotonic()
+        if owner._state == "ai":
+            owner._shared_times["move"] = owner._raw_motion_at
         return
     owner._last_physical_event = time.monotonic()
     # Preserve arrival time: queue latency must not join separate gestures.

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
-import hashlib
 import io
 import logging
 import time
@@ -25,7 +24,7 @@ from fastmcp.utilities.types import Image
 from mcp.types import ToolAnnotations
 from windows_mcp.desktop import excel_guard, focus_recovery, window_capture
 
-from windows_mcp import uia
+from windows_mcp import uia, vision
 from windows_mcp.desktop.virtual_pointer import runtime_key
 from windows_mcp.desktop.text_finder import EscapeAbortedError, escape_guard
 from windows_mcp.desktop.window_access import input_warning
@@ -44,6 +43,8 @@ class _WindowSnapshot(NamedTuple):
     region: list[int] | None
     query: str
     stamp: tuple | None
+    session: object | None
+    vision_enabled: bool | None
 
 
 _CACHE_LIMIT = 32
@@ -216,10 +217,14 @@ def _state_stamp(hwnd, title):
     return stamp
 
 
-def _live_snapshot(hwnd, rev=None):
+def _live_snapshot(hwnd, rev=None, *, metadata_only=False):
     with _CACHE_LOCK:
         snapshot = _CACHE.get(hwnd)
     if not snapshot or not snapshot.stamp or (rev is not None and snapshot.rev != int(rev)):
+        return None
+    session = vision._session_key()
+    if not session or (session != snapshot.session and not (
+            metadata_only and session is vision._LOCAL_SESSION)):
         return None
     try:
         current = _state_stamp(hwnd, snapshot.title) == snapshot.stamp
@@ -298,7 +303,7 @@ def get_cached_element(
 
 
 def get_last_rev(hwnd: int) -> int:
-    snapshot = _live_snapshot(hwnd)
+    snapshot = _live_snapshot(hwnd, metadata_only=True)
     return snapshot.rev if snapshot else 0
 
 
@@ -607,6 +612,8 @@ def capture_window_state_text(
     query: str | None = None,
     capture_target: window_capture.Target | None = None,
     pending: list[_WindowSnapshot] | None = None,
+    ctx: Context | None = None,
+    vision_enabled: bool | None = None,
 ) -> tuple[str, int, list[int] | None]:
     """抓取目标窗口精简 UIA 树；update_cache=True 时才更新交付给模型的基线与 rev。"""
     global _REV_SEQ
@@ -627,9 +634,13 @@ def capture_window_state_text(
     if scope:
         elements = {i: e for i, e in elements.items() if scope in e["name"].casefold()}
         sig_map = {e["key"]: sig_map[e["key"]] for e in elements.values()}
+    session = vision._session_key(ctx)
     with _CACHE_LOCK:
         previous = _CACHE.get(hwnd)
-        if previous and (previous.stamp != stamp or previous.title != title):
+        if previous and (not session or previous.session != session
+                         or previous.stamp != stamp or previous.title != title):
+            # Preserve only the high-water index. A different session must
+            # receive a full tree and cannot act on a previous client's IDs.
             previous = previous._replace(stamp=None, elements={}, signatures={}, rev=0)
         elements, next_index = _number_elements(elements, previous)
         prev = previous.signatures if previous and previous.stamp and previous.query == scope else None
@@ -645,7 +656,10 @@ def capture_window_state_text(
     partial_tag = " partial=True" if partial else ""
     if scope:
         partial_tag += " filtered"
-    if diff and prev is not None:
+    unchanged = repeat and sig_map == prev and elements == previous.elements
+    if unchanged:
+        lines.append(f"hwnd={hwnd} rev={rev}{partial_tag} Diff=无变化")
+    elif diff and prev is not None:
         added = [e for e in elements.values() if e["key"] not in prev]
         changed = [
             e for e in elements.values() if e["key"] in prev and prev[e["key"]] != sig_map[e["key"]]
@@ -663,9 +677,8 @@ def capture_window_state_text(
         elif not added and not changed and not removed_keys and not moved:
             lines.append(f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff=无变化 (共 {len(elements)} 项)")
         else:
-            lines.append(
-                f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff: +{len(added)} ~{len(changed)+len(moved)} -{len(removed_keys)} (共 {len(elements)} 项)"
-            )
+            delta = f"hwnd={hwnd} rev={rev}{partial_tag} Diff: +{len(added)} ~{len(changed)+len(moved)} -{len(removed_keys)}"
+            lines.append(delta if repeat else f"Window={title!r} {delta} (共 {len(elements)} 项)")
             lines.extend(_rows(added[:80], "+ "))
             lines.extend(_rows(changed[:40], "~ "))
             if moved:
@@ -696,8 +709,11 @@ def capture_window_state_text(
             lines[0] += " Region=" + ",".join(map(str, region))
     else:
         lines.append(f"Elapsed={dt_ms:.0f}ms{settle_tag} Region={region}")
+    if vision_enabled and not (unchanged and previous.vision_enabled):
+        lines.append("[Vision=ON]")
     if update_cache:
-        snapshot = _WindowSnapshot(rev, sig_map, elements, next_index, title, region, scope, stamp)
+        snapshot = _WindowSnapshot(rev, sig_map, elements, next_index, title, region, scope,
+                                   stamp, session, vision_enabled)
         if pending is not None:
             pending.append(snapshot)
         else:
@@ -705,7 +721,15 @@ def capture_window_state_text(
     return "\n".join(lines), hwnd, region
 
 
-def _inline_window(target, text_out, *, session, allow_diff):
+def _publish_image(key, signature):
+    with _CACHE_LOCK:
+        _IMAGE_BASELINES[key] = (signature, time.monotonic())
+        _IMAGE_BASELINES.move_to_end(key)
+        if len(_IMAGE_BASELINES) > _CACHE_LIMIT:
+            _IMAGE_BASELINES.popitem(last=False)
+
+
+def _inline_window(target, text_out, *, session, allow_diff, pending_image=None):
     """Unchanged-frame detection never substitutes for a new guarded window capture."""
     from windows_mcp.tools.batch import _encode_image_bytes
 
@@ -713,12 +737,12 @@ def _inline_window(target, text_out, *, session, allow_diff):
     img = window_capture.capture(target)
     if session:
         key = (session, target.key[0])
-        signature = (target.key, target.title, img.mode, img.size, hashlib.sha256(img.tobytes()).digest())
+        signature = (target.key, target.title, img.mode, img.size, vision._pixel_hash(img))
         with _CACHE_LOCK:
             previous = _IMAGE_BASELINES.get(key)
         if (allow_diff and previous and signature == previous[0]
                 and time.monotonic() - previous[1] < 30):
-            return text_out + "\nImg=无变化，diff=false 重取"
+            return text_out + ("\nImg=无变化" if activity.compact() else "\nImg=无变化，diff=false 重取")
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -734,11 +758,10 @@ def _inline_window(target, text_out, *, session, allow_diff):
     )
     result = [text_out + meta, Image(data=encoded, format=out_fmt)]
     if session:
-        with _CACHE_LOCK:
-            _IMAGE_BASELINES[key] = (signature, time.monotonic())
-            _IMAGE_BASELINES.move_to_end(key)
-            if len(_IMAGE_BASELINES) > _CACHE_LIMIT:
-                _IMAGE_BASELINES.popitem(last=False)
+        if pending_image is not None:
+            pending_image.append((key, signature))
+        else:
+            _publish_image(key, signature)
     return result
 
 
@@ -780,6 +803,8 @@ def register(mcp, *, get_desktop, get_analytics):
 
         target = window_capture.bind(window) if want_shot else None
         pending = []
+        pending_image = []
+        vision_enabled = vision.status()["enabled"]
         if target:
             window = f"hwnd:{target.key[0]}"
         if want_text:
@@ -792,6 +817,8 @@ def register(mcp, *, get_desktop, get_analytics):
                 query=query,
                 capture_target=target,
                 pending=pending,
+                ctx=ctx,
+                vision_enabled=vision_enabled,
             )
         else:
             t0 = time.perf_counter()
@@ -805,20 +832,21 @@ def register(mcp, *, get_desktop, get_analytics):
             warning = input_warning(hwnd)
             if warning:
                 text_out += "\n" + warning
-        from windows_mcp import vision
-        if vision.status()["enabled"]:
-            text_out += "\n[Vision=ON]"
+            if vision_enabled:
+                text_out += "\n[Vision=ON]"
         result = text_out
         if want_shot:
-            try:
-                session = ctx.session_id if ctx is not None else None
-            except (RuntimeError, AttributeError):
-                session = None
-            result = _inline_window(target, text_out, session=session, allow_diff=diff is not None and use_diff)
+            session = pending[0].session if pending else vision._session_key(ctx)
+            result = _inline_window(
+                target, text_out, session=None if session is vision._LOCAL_SESSION else session,
+                allow_diff=diff is not None and use_diff, pending_image=pending_image,
+            )
         # Do not advance the delivered revision when window capture fails.
         if pending:
             _publish_snapshot(hwnd, pending[0])
         else:
             with _CACHE_LOCK:
                 _LAST_HWND = hwnd
+        if pending_image:
+            _publish_image(*pending_image[0])
         return result

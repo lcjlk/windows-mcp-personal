@@ -29,8 +29,12 @@ async def main():
         assert host and gui.GetForegroundWindow() == host.hwnd
     env = {**os.environ, **server["env"], "WINDOWS_MCP_CLIENT": "chatgpt" if timing else "off"}
     assert env["WINDOWS_MCP_POINTER"] == "virtual" and env["WINDOWS_MCP_COOPERATIVE"] == "1"
+    command, args = sys.executable, ["-m", "windows_mcp", *server["args"]]
+    if "--installed" in sys.argv:
+        command, args = server["command"], server["args"]
+        env.pop("PYTHONPATH", None)
     params = StdioServerParameters(
-        command=sys.executable, args=["-m", "windows_mcp", *server["args"]], env=env
+        command=command, args=args, env=env
     )
     key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\excel.exe"
     excel = winreg.QueryValue(winreg.HKEY_LOCAL_MACHINE, key)
@@ -50,7 +54,7 @@ async def main():
         try:
             status = json.loads(await call("ControlStatus", start_task=True))
             print(status["build"], flush=True)
-            assert status["build"].endswith(os.environ.get("TEST_BUILD","r9"))
+            assert status["build"].endswith(os.getenv("TEST_BUILD", "r10"))
             print("client", status["pointer_mode"], status["cooperative"], status["vision"], flush=True)
             assert status["state"] == "ready", "Desktop occupied, no test launched"
             proc = subprocess.Popen([excel, "/x"])
@@ -113,7 +117,12 @@ async def main():
 
             try:
                 assert active().ClassName == "XLSpreadsheetCell"
-                for i in range(3):
+                if "--strict-series" in sys.argv:
+                    from manual_formula_r10 import verify_formulas
+                    await verify_formulas(check, run, active, paste)
+                    return
+                stress = "--stress" in sys.argv
+                for i in range(10 if stress else 3):
                     steps = [paste(f"测试{n}\t{n+2}", expected_before=f"测试{n-1}" if n else "")
                              for n in range(i*10, (i+1)*10)]
                     t = time.perf_counter()
@@ -121,7 +130,7 @@ async def main():
                     print("10x2", round(time.perf_counter()-t,3), "bytes", len(report.encode()),
                           report[:95], flush=True)
                     assert "verified=grid:2" in report
-                if os.getenv("SPEED_ONLY"):
+                if stress or os.getenv("SPEED_ONLY"):
                     print("PASS speed", flush=True)
                 else:
                     for j in range(2):
@@ -148,7 +157,7 @@ async def main():
                                 ("[DISPATCHED_ONCE]" in report and "verified=" not in report))
                         assert active().GetPattern(uia.PatternId.ValuePattern).Value == str(n+2)
                     print("PASS formula 10", flush=True)
-                    for i in range(5):
+                    for i in range(6):
                         await check([["shift+f11"],dict(op="wait",duration=.42)])
                         sheet = active().GetParentControl().GetParentControl().AutomationId
                         assert sheet == f"Sheet{i+2}", sheet
@@ -163,7 +172,7 @@ async def main():
                         await check([["alt","j","c","a","d"],dict(op="wait",duration=.22),["o"],
                                      dict(op="wait",duration=.45),dict(op="exit_chart",name=name,expected_sheet=sheet)])
                         prior="各区销量"
-                        for j in range(4):
+                        for j in range(5):
                             value=f"销量{i+1}-{j+1}"
                             args = dict(screenshot_after=True, expected_sheet=sheet, wait_settled=True) if j==0 else {}
                             report=await check([["ctrl+home","right"],paste(value,"B1",sheet,

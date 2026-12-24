@@ -388,17 +388,36 @@ def _fast_scroll(
 
 def _clipboard_before_write(guard):
     before = _clipboard_seq()
-    for attempt in range(2):
+    deadline = time.monotonic() + .48
+    for attempt in range(3):
         guard()
         prior = uia.GetClipboardSnapshot()
         if before < 0 or _clipboard_seq() != before:
             paste_verify.reject("剪贴板已变化，未粘贴")
         if prior is not None:
             return before, prior
-        if not attempt:
-            activity.count("clipboard_busy_rechecks")
-            _sleep_interruptible(.035)
+        if attempt == 2 or time.monotonic() >= deadline:
+            break
+        activity.count("clipboard_busy_rechecks")
+        _sleep_interruptible(.016 if not attempt else .035)
     paste_verify.reject("剪贴板仍被占用，未粘贴")
+
+
+def _clipboard_ready(receipt, seq):
+    """Wait only for a temporary reader of our own clipboard sequence."""
+    deadline = time.monotonic() + .23
+    waited = False
+    while ctypes.windll.user32.GetOpenClipboardWindow():
+        receipt.guard()
+        if _clipboard_seq() != seq:
+            paste_verify.reject("等待期间剪贴板发生变化，未粘贴")
+        if time.monotonic() >= deadline:
+            paste_verify.reject("派发前剪贴板仍被占用，未粘贴")
+        activity.count("clipboard_preflight_rechecks")
+        waited = True
+        _sleep_interruptible(.008)
+    if waited:
+        receipt.guard(check_element=True, before_write=True)
 
 
 def _restore_clipboard(seq, text, prior):
@@ -442,7 +461,7 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
             paste_verify.reject("粘贴起点不符，未写入")
     before, prior = _clipboard_before_write(receipt.guard)
     receipt.guard(check_element=True)
-    if not uia.SetClipboardText(text, expected_sequence=before):
+    if not uia.SetClipboardText(text, expected_sequence=before, transient=bool(receipt.grid_address)):
         paste_verify.reject("剪贴板写入失败")
     seq = _clipboard_seq()
     try:
@@ -456,7 +475,32 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
         receipt.guard(check_element=True, before_write=True)
         if _clipboard_seq() != seq:
             paste_verify.reject("派发前剪贴板已变化")
-        desktop.shortcut("ctrl+v")
+        if receipt.grid_address and vp.enabled():
+            _clipboard_ready(receipt, seq)
+
+            def preflight():
+                # No waiting or UI navigation with Ctrl held.
+                escape_guard.check()
+                receipt.guard()
+                if _clipboard_seq() != seq:
+                    paste_verify.reject("派发前剪贴板变化")
+                return not ctypes.windll.user32.GetOpenClipboardWindow()
+
+            for attempt in range(3):
+                if desktop.shortcut("ctrl+v", grid_preflight=preflight) is not False:
+                    break
+                # A reader raced the Ctrl-down event. V has never gone down,
+                # Ctrl is now up. Revalidate the cell and sequence from scratch.
+                if attempt == 2:
+                    paste_verify.reject("派发前剪贴板仍被占用，未粘贴")
+                activity.count("clipboard_preflight_rechecks")
+                _clipboard_ready(receipt, seq)
+                receipt.guard(check_element=True, before_write=True)
+                if _clipboard_seq() != seq:
+                    paste_verify.reject("派发前剪贴板已变化")
+        else:
+            desktop.shortcut("ctrl+v")
+        receipt.allow_tool_wait = "verify_timeout" not in step and bool(receipt.grid_address)
         result = receipt.verify(_sleep_interruptible, timeout)
         if press_enter:
             escape_guard.check()
@@ -1711,6 +1755,10 @@ def _run_step(
         if int(ctypes.windll.user32.GetForegroundWindow() or 0) != switch_hwnd:
             raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口。")
         owner.record_step_current()
+        if "wait_after" not in step and cfg.get("focus") and name.lower().startswith("hwnd:"):
+            # Handle-bound activation was verified by switch_to and Win32.
+            # Allow one frame, then bind the same foreground identity again.
+            wait_after = .016
         if wait_after > 0:
             _sleep_interruptible(wait_after)
         _bind_foreground(cfg, switch_hwnd, f"hwnd:{switch_hwnd}" if cfg.get("focus") else name)
@@ -1825,7 +1873,7 @@ def _brief_details(steps, summaries):
     receipts = []
     for step, line in zip(steps, summaries, strict=True):
         if step["op"] == "paste" and (m := re.fullmatch(
-                r"(\d+)\. paste\(verified=(grid:\d+(?:,formula_(?:presence|exact):\d+)*(?:,linked)?),len=\d+\)", line)):
+                r"(\d+)\. paste\(verified=(grid:\d+(?:,formula_(?:presence|exact):\d+)*(?:,bar)?(?:,linked)?),len=\d+\)", line)):
             receipts.append((len(lines), m[1], "verified=" + m[2]))
         elif step["op"] == "switch" and (m := re.fullmatch(r"(\d+)\. (switch\(hwnd:\d+\))", line)):
             receipts.append((len(lines), m[1], m[2]))
@@ -1840,7 +1888,13 @@ def _brief_details(steps, summaries):
         for quality, group in groups.items():
             if len(group) < 2:
                 continue
-            indices = ",".join(n for _, n in group)
+            first, last = group[0][1], group[-1][1]
+            stride = int(group[1][1]) - int(first)
+            if len(group) >= 5 and stride > 0 and all(
+                    int(n) == int(first) + i * stride for i, (_, n) in enumerate(group)):
+                indices = f"{first}-{last}" + (f"/{stride}" if stride > 1 else "")
+            else:
+                indices = ",".join(n for _, n in group)
             lines[group[0][0]] = f"#{indices} {quality} ×{len(group)}"
             for pos, _ in group[1:]:
                 lines[pos] = ""

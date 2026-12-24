@@ -94,6 +94,11 @@ class ControlCoordinator:
         self.shared_input_kind = ""
         self._shortcut_ack: tuple[int, int, float] | None = None
         self._last_other_input = 0.0
+        self._motion_ack: tuple[int, int, float] | None = None
+        self._nonmotion_at = 0.0
+        self._raw_motion_at = 0.0
+        # Last anonymous event per class. Never collect key values or cursor paths.
+        self._shared_times: dict[str, float] = {}
         self.esc_serial = 0
         self._last_point: tuple[int, int] | None = None  # Cursor baseline for activity.
         self._last_move = 0.0
@@ -283,6 +288,8 @@ class ControlCoordinator:
         elif state == "user" and previous == "ai":
             self._declined = True
         self._generation += 1
+        self._motion_ack = None
+        self._shared_times = {}
         self._visual_armed = state == "ai" and self._health_probe is None
         self._visual_paused = False
         self._visual_event_stamp = self._last_physical_event
@@ -697,12 +704,17 @@ class ControlCoordinator:
             # Motion never takes ownership or prolongs same-window input waits.
             # It still rules out a fast foreground switch.
             self._shortcut_ack = None
+            self._motion_ack = None
             self._last_other_input = time.monotonic()
+            if wparam != 0x200:
+                self._nonmotion_at = self._last_other_input
         return control_hooks.physical_mouse(self, code, wparam, lparam)
 
     def _physical_key(self, code, wparam, lparam):
         if code >= 0:
             self._shortcut_ack = None
+            self._motion_ack = None
+            self._nonmotion_at = time.monotonic()
             try:
                 data = ctypes.cast(lparam, ctypes.POINTER(_KeyHookData)).contents
                 if data.flags & 0x10 and data.dwExtraInfo == SHORTCUT_MARK:
@@ -714,12 +726,7 @@ class ControlCoordinator:
                 self._last_other_input = time.monotonic()
         return control_hooks.physical_key(self, code, wparam, lparam)
 
-    def last_input_was_shortcut(self, tick: int, quiet: float) -> bool:
-        """Only an explicit, guarded switch may discount our own last key-up."""
-        ack = self._shortcut_ack
-        if not ack or ack[:2] != (tick & 0xffffffff, self._generation):
-            return False
-        now = time.monotonic()
+    def _shared_lease_ready(self) -> bool:
         return bool(
             self.enabled and self._state == "ai" and self._active_calls and self._suppress
             and self._key_hook and self._mouse_hook and not self._rotating
@@ -727,9 +734,34 @@ class ControlCoordinator:
             and not self._fast_takeover and not self._fast_pending
             and not self._pressed and not self._mouse_down and not self.input_ledger.pending()
             and os.getenv("WINDOWS_MCP_COOPERATIVE") == "1"
+        )
+
+    def last_input_was_shortcut(self, tick: int, quiet: float) -> bool:
+        """Only an explicit, guarded switch may discount our own last key-up."""
+        ack = self._shortcut_ack
+        if not ack or ack[:2] != (tick & 0xffffffff, self._generation):
+            return False
+        now = time.monotonic()
+        return bool(
+            self._shared_lease_ready()
             and 0 <= now - ack[2] < quiet
             and now - max(self._last_other_input, self._last_physical_event, self.shared_input_at) >= quiet
             and self._shortcut_ack is ack
+        )
+
+    def settled_motion(self, tick: int, shared_at: float, quiet: float, settle: float) -> bool:
+        """Prove only pointer motion followed the input that paused this batch."""
+        ack = self._motion_ack
+        if not ack or ack[:2] != (tick & 0xffffffff, self._generation):
+            return False
+        now = time.monotonic()
+        return bool(
+            0 < shared_at == self.shared_input_at <= ack[2]
+            and now - max(shared_at, self._last_physical_event, self._nonmotion_at) >= quiet
+            and settle <= now - ack[2] < quiet
+            and now - self._raw_motion_at >= settle
+            and self._shared_lease_ready()
+            and self._motion_ack is ack
         )
 
     def _raw_input(self, lparam) -> None:
@@ -792,6 +824,7 @@ class ControlCoordinator:
                 _user32.UnhookWindowsHookEx(key)
             raise ctypes.WinError(ctypes.get_last_error())
         old_mouse, old_key = self._mouse_hook, self._key_hook
+        self._motion_ack = None  # Require fresh proof after a hook rotation.
         self._mouse_hook, self._key_hook = mouse, key
         for old in (old_mouse, old_key):
             if old:

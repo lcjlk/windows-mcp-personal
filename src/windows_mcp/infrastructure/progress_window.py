@@ -15,7 +15,6 @@ import win32gui as gui
 from PIL import Image, ImageDraw, ImageFont
 
 from windows_mcp.desktop.flash_overlay import _push_bitmap
-from windows_mcp.desktop import operation_queue
 from windows_mcp.desktop.overlay_bitmap import premultiplied_bgra
 
 STATUS = {"running": "正在操作电脑", "done": "操作完成", "paused": "已暂停",
@@ -267,6 +266,9 @@ def main():
             refresh = time.monotonic() + 0.2
             caption = "MCP  /  PERSONAL"
             try:
+                # Cooperative pointer-only helpers never draw this secondary
+                # panel. Keep server and queue imports off their first frame.
+                from windows_mcp.desktop import operation_queue
                 info = operation_queue.shared().status(parent)
                 if info["active"] and info["this_server"] != 1:
                     gui.ShowWindow(hwnd, 0)

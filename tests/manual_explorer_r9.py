@@ -37,7 +37,7 @@ async def main():
 
         try:
             status = json.loads(await call("ControlStatus", start_task=True))
-            assert status["build"].endswith("r9") and status["state"] == "ready"
+            assert status["build"].endswith(os.getenv("TEST_BUILD", "r10")) and status["state"] == "ready"
             os.startfile(root)
             for _ in range(75):
                 await asyncio.sleep(.1)

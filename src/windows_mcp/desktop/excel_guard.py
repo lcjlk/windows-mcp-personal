@@ -131,6 +131,70 @@ def grid_focus(hwnd, ctrl, cell_id="A1", sheet_name=None):
     return ctrl
 
 
+def formula_bar(hwnd, pid, cell):
+    """Read only the active cell's native Excel formula bar, without taking focus.
+
+    A marked formula in a different cell, a selected chart or an editor with
+    uncommitted changes must never supply evidence for the current write.
+    """
+    try:
+        if (not cell.HasKeyboardFocus or cell.ProcessId != pid or cell.ClassName != "XLSpreadsheetCell"
+                or not cell.GetPattern(uia.PatternId.SelectionItemPattern).IsSelected
+                or gui.GetForegroundWindow() != hwnd or focus.window_pid(hwnd) != pid):
+            return None
+        native = focused_child(hwnd)
+        if not native or gui.GetClassName(native) != "EXCEL7":
+            return None
+        bar = gui.FindWindowEx(hwnd, 0, "EXCEL<", None)
+        if (not bar or not gui.IsWindowVisible(bar) or not gui.IsWindowEnabled(bar)
+                or gui.GetParent(bar) != hwnd or focus.window_pid(bar) != pid):
+            return None
+        editor = uia.ControlFromHandle(bar).GetFirstChildControl()
+        if (not editor or editor.ClassName != "XLFormulaBarEditor" or editor.AutomationId != "FormulaBar"
+                or editor.ControlTypeName != "EditControl" or editor.ProcessId != pid or editor.IsPassword
+                or not editor.IsEnabled or editor.IsOffscreen or editor.HasKeyboardFocus
+                or editor.GetParentControl().NativeWindowHandle != bar):
+            return None
+        raw = editor.GetPattern(uia.PatternId.TextPattern).DocumentRange.GetText(32769)
+        if (isinstance(raw, str) and raw.startswith("=") and len(raw) <= 32768
+                and gui.GetForegroundWindow() == hwnd and focused_child(hwnd) == native
+                and uia.ControlsAreSame(cell, uia.GetFocusedControl())):
+            return raw
+    except (AttributeError, OSError, gui.error, ctypes.COMError, ValueError):
+        pass
+    return None
+
+
+def paste_alert(hwnd, pid, dialog):
+    """Recognize only known text on an owned, modal Excel dialog. No dismissal."""
+    try:
+        if (not dialog or gui.GetClassName(dialog) not in ("NUIDialog", "bosa_sdm_XL9", "#32770")
+                or gui.GetForegroundWindow() != dialog or gui.GetAncestor(dialog, 3) != hwnd
+                or focus.window_pid(dialog) != pid or focus.window_pid(hwnd) != pid
+                or gui.GetClassName(hwnd) != "XLMAIN" or gui.IsWindowEnabled(hwnd)):
+            return None
+        pending = [uia.ControlFromHandle(dialog)]
+        for _ in range(32):
+            if not pending:
+                break
+            node = pending.pop()
+            if node.ProcessId != pid or node.IsOffscreen:
+                continue
+            if node.ControlTypeName == "TextControl":
+                text = " ".join(node.Name.lower().split())
+                if any(s in text for s in ("无法粘贴数据", "不能粘贴数据", "cannot paste the data",
+                                           "can’t paste the data", "can't paste the data")):
+                    return "refused"
+                if any(s in text for s in ("您粘贴的数据与选择的数据大小不一样", "粘贴区域大小不同",
+                                           "copy area and the paste area", "data you're pasting isn't the same size")):
+                    return "size"
+            elif node.ControlTypeName in ("WindowControl", "PaneControl", "GroupControl", "CustomControl"):
+                pending.extend(reversed(node.GetChildren()[:16]))
+    except (AttributeError, OSError, gui.error, ctypes.COMError, ValueError):
+        pass
+    return None
+
+
 def require_grid_for_goto(session, hwnd):
     """Protect against Ctrl+G during chart editing or after a ribbon transition."""
     check_target(session, hwnd)

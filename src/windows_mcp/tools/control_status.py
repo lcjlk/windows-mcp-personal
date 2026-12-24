@@ -9,6 +9,41 @@ from windows_mcp.infrastructure import activity
 from windows_mcp.infrastructure.thread_affinity import uia_worker_status
 
 
+def _compact_status(report):
+    """Keep ownership and task information. Full diagnostics are opt-in."""
+    report.pop("generation", None)
+    queue = report.get("desktop_queue")
+    if queue and not (queue.get("active") or queue.get("waiting") or queue.get("this_server")):
+        report["desktop_queue"] = {"waiting": 0, "this_server": 0}
+    worker = report["uia_worker"]
+    if not (report["ui_busy"] or worker.get("queued_calls") or worker.get("abandoned_calls")):
+        report["uia_worker"] = {"abandoned_calls": 0}
+    report["notice"] = {k: v for k, v in report["notice"].items() if k != "panel"}
+    report["vision"] = {k: v for k, v in report["vision"].items() if k in ("enabled", "provider")}
+    timing = dict(report["timing"])
+    for key in ("takeover_idle_seconds", "stall_seconds", "last_input_kind", "last_input_monotonic_ms"):
+        timing.pop(key, None)
+    events = timing.get("events", [])
+    if len(events) > 3:
+        timing["events_omitted"] = len(events) - 3
+    if events:
+        timing["events"] = [
+            {k: v for k, v in row.items() if k not in ("input_times_ms", "attempt_ms", "activation_ms")}
+            for row in events[-3:]
+        ]
+    report["timing"] = timing
+
+    task, totals = report["task"], report["metrics"]
+    if task and not totals["issues"] and totals == task["metrics"]:
+        # Keep all per-task counters and the conventional lifetime overview.
+        # Never perform a lossy merge of different intervals.
+        report["metrics_match_task"] = True
+        report["metrics"] = {k: v for k, v in totals.items() if k not in (
+            "request_utf8_bytes", "response_utf8_bytes", "image_bytes", "responses", "tool_ms", "text_tokens_estimate"
+        )}
+    return report
+
+
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="ControlStatus",
@@ -36,18 +71,16 @@ def register(mcp, *, get_desktop, get_analytics):
         if operation_queue.enabled:
             status = {**status, "desktop_queue": operation_queue.shared().status()}
         from windows_mcp import vision
-        brief = activity.compact() and not details
+        brief = activity.compact() and not details and not release
         timing = focus_recovery.diagnostics(controller) if hasattr(controller, "shared_input_at") else {}
-        if brief and len(timing.get("events", [])) > 3:
-            timing["events_omitted"] = len(timing["events"]) - 3
-            timing["events"] = timing["events"][-3:]
-        return {
+        totals, task = activity.status_metrics(brief=brief)
+        report = {
             **status,
-            "build": "coop-3.15.8-r9",
+            "build": "coop-3.15.8-r10",
             "vision": vision.status(),
-            "task": activity.task_metrics(brief=brief),
+            "task": task,
             "consent_countdown_seconds": getattr(controller, "consent_countdown_seconds", None),
-            "metrics": activity.metrics(brief=brief),
+            "metrics": totals,
             "notice": control_overlay.notice_status(),
             "capture_policy": "explicit_full_window_only",
             "timing": timing,
@@ -56,3 +89,16 @@ def register(mcp, *, get_desktop, get_analytics):
             "ui_busy": worker["busy"],
             "uia_worker": worker,
         }
+        if not brief and task:
+            # Preserve R9's sparse task counters. Every positive observation,
+            # R10 diagnostic and distinct interval is retained. Zero totals
+            # need not be serialized twice when the task also recorded zero.
+            retain = {"calls", "batches", "images", "issues", "status_calls", "responses",
+                      "request_utf8_bytes", "response_utf8_bytes", "image_bytes", "tool_ms",
+                      "text_tokens_estimate", "guard_stops", "dispatched_unconfirmed", "faults",
+                      "confirmed_rejections", "paste_preflight_stops", "excel_paste_rejected",
+                      "excel_paste_prompts", "formula_bar", "formula_bar_rechecks",
+                      "paste_selection_rechecks", "clipboard_preflight_rechecks", "paste_grid_settles"}
+            task["metrics"] = {k: v for k, v in task["metrics"].items()
+                               if v or k in retain or totals.get(k)}
+        return _compact_status(report) if brief else report

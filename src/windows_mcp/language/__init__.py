@@ -174,7 +174,7 @@ _VIRTUAL_ZH = {
     "WaitFor": "等 text_exists、active_window、element_exists、element_enabled 或 focused_element，传 text 或 window_name。",
     "Batch": (
         "绑定唯一 window。steps 用操作对象或嵌套 shortcut 组。click_idx(index,rev)，跨窗 switch(name)，同进程弹窗或改名接 await_window(name=完整标题)，关闭接 await_parent。"
-        "return_state 取增量，state_query 筛选，details 详报。paste(text) 默认回读，expected_sheet/expected_cell 限起点，expected_before 核原值，expected_results 按行核结果，strict_formulas 核原文。"
+        "return_state 取增量，state_query 筛选，details 详报。paste 默认回读，expected_sheet/expected_cell 限起点，expected_before 核原值，expected_results 按行核结果，strict_formulas 核原文，bar 仅核起点。"
         "菜单从 alt 整组发送，await_focus 等焦点。rename_item(rename_from,text) 须已进入资源管理器编辑框。rename_sheet(expected_sheet,name) 改表名。"
         "同名用 Excel /x 后接 await_excel(name=文件名.xlsx)。exit_chart(name=图表对象名,expected_sheet) 返回网格，勿重复插图。截图用 wait_settled 和 expected_sheet。"
         "CONTEXT_LOST 后重新观察。save_recipe 会覆盖，管理员操作须授权。"

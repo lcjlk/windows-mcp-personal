@@ -139,9 +139,9 @@ async def main():
             print(name, msg[:580], flush=True)
             return msg
 
-        status = await call("ControlStatus")
+        status = await call("ControlStatus", details=True)
         assert '"cooperative":true' in status.replace(" ", "")
-        assert "coop-3.15.8-r9" in status
+        assert json.loads(status)["build"].endswith(os.getenv("TEST_BUILD", "r10"))
         assert json.loads(status)["notice"]["layout"] == "top_center"
         consent = json.loads(status)["consent_countdown_seconds"]
         print("consent countdown seconds", consent, flush=True)
@@ -221,7 +221,7 @@ async def main():
                 "6/6" in result and events == [101, 102] and proof and gui.GetCursorPos() == start
             )
             handle = f"hwnd:{root}"
-            status = await call("ControlStatus")
+            status = await call("ControlStatus", details=True)
             assert '"visible":1' in status.replace(" ", "") and "physical_esc" in status
             assert "WINDOW_AMBIGUOUS" in await call("WindowState", window=renamed)
             gui.SetWindowText(other, other_title)
@@ -369,7 +369,7 @@ async def main():
             assert "CONTEXT_LOST" in stopped and gui.GetForegroundWindow()==root
             assert gui.GetWindowText(field)=="已核验"
             gui.ShowWindow(other,0)
-            stats = json.loads(await call("ControlStatus"))["metrics"]
+            stats = json.loads(await call("ControlStatus", details=True))["metrics"]
             print("metrics", stats, flush=True)
             assert stats["parent_returns"] == 2 and stats["restores"] >= 1
             assert stats["virtual_double_clicks"] == 1 and stats["images"] >= 6
@@ -392,7 +392,7 @@ async def main():
             release = await call("ControlStatus", release=True)
             assert '"visible":0' in release.replace(" ", "")
             await asyncio.sleep(0.25)
-            released = await call("ControlStatus")
+            released = await call("ControlStatus", details=True)
             assert '"visible":0' in released.replace(" ", "")
 
 

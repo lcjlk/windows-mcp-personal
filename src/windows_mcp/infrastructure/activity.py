@@ -134,11 +134,15 @@ def status_requested(start):
 
 def task_metrics(*, brief=False):
     with _stats_lock:
-        if _baseline is None:
-            return None
-        delta = {k: v - _baseline[k] for k, v in _counts.items()}
-        return {"id": _task_id, "elapsed_ms": round((time.monotonic() - _task_since)*1000),
-                "metrics": _summary(delta, brief)}
+        return _task_locked(brief)
+
+
+def _task_locked(brief):
+    if _baseline is None:
+        return None
+    delta = {k: v - _baseline[k] for k, v in _counts.items()}
+    return {"id": _task_id, "elapsed_ms": round((time.monotonic() - _task_since)*1000),
+            "metrics": _summary(delta, brief)}
 
 
 def _accumulate(delta):
@@ -157,13 +161,13 @@ def count(event, amount=1):
 
 _GUARDS = (
     "USER_CONTROL", "TAKEOVER_PENDING", "CONTROL_DENIED", "PHYSICAL_INPUT_HELD",
-    "CONTROL_PREEMPTED", "ESC_ABORT", "CANCELLED", "FOCUS_TIMEOUT", "PASTE_UNCONFIRMED",
+    "CONTROL_PREEMPTED", "ESC_ABORT", "CANCELLED", "FOCUS_TIMEOUT", "EXCEL_PASTE_PROMPT", "PASTE_UNCONFIRMED",
     "CONTEXT_LOST", "POPUP_FOCUS", "VIEW_MISMATCH", "FOCUS_CHANGED", "TARGET_CHANGED",
     "VIRTUAL_POINTER", "WINDOW_AMBIGUOUS", "WINDOW_TIMEOUT", "EXCEL_NAME_CONFLICT",
     "WINDOW_BUSY", "WINDOW_ONLY", "WINDOW_REQUIRED", "QUEUE_BUSY", "QUEUE_FULL",
     "QUEUE_TIMEOUT", "REVIEW_CANCELLED", "REVIEW_EXPIRED", "ACCESS_UNKNOWN", "UIPI",
 )
-_CODES = _GUARDS + (
+_CODES = ("EXCEL_PASTE_REJECTED",) + _GUARDS + (
     "CONTROL_UNAVAILABLE", "INPUT_FAILED", "WINDOW_CAPTURE_FAILED", "VISION_ERROR",
     "REVIEW_FAILED", "INVALID_ARGUMENT",
 )
@@ -172,6 +176,7 @@ _FAILURE_PREFIXES = ("Error", *(f"[{code}]" for code in _CODES))
 
 def _issue(name, value, completed, code):
     head = value.partition("\n")[0]
+    source = head
     failed = not completed or head.startswith(_FAILURE_PREFIXES)
     if name in {"Screenshot", "Snapshot"} and head.startswith('["Error capturing screenshot:'):
         # The image tools serialize some errors as a one-element JSON array.
@@ -179,12 +184,24 @@ def _issue(name, value, completed, code):
     if name == "Batch":
         failed |= (any(s in head for s in ("Batch 中止", "Batch 暂停", "Batch 部分失败"))
                    or "\n后置截图失败:" in value or "\n[State 抓取失败:" in value)
+        # A later read can contain literal error codes or an unrelated shot
+        # failure. Prefer the original stop; inspect only failure lines.
+        if failed and not any(f"[{key}]" in head for key in _CODES):
+            for line in value.splitlines()[1:]:
+                number, sep, detail = line.partition(". ")
+                if (line.startswith(("后置截图失败:", "[State 抓取失败:")) or
+                        (sep and number.isdecimal() and detail.startswith(("FAILED(", "YIELD:")))):
+                    source = line
+                    break
     if not failed:
         return None
     # Use only fixed labels. Never derive metric keys from the caller's data.
     if code not in _CODES:
-        code = next((key for key in _CODES if f"[{key}]" in value), "OTHER")
-    if "[DISPATCHED_ONCE]" in value:
+        code = next((key for key in _CODES if f"[{key}]" in source), "OTHER")
+    if code == "EXCEL_PASTE_REJECTED":
+        # Distinct from a missing readback even if Ctrl+V was dispatched.
+        return code, "confirmed_rejections"
+    if "[DISPATCHED_ONCE]" in source:
         return code, "dispatched_unconfirmed"
     if code == "OTHER" and name == "Batch" and ("steps[" in head or "快捷键无效" in head):
         return "INVALID_ARGUMENT", "guard_stops"
@@ -221,6 +238,8 @@ def _record_response(name, result, completed, code=None):
     if issue:
         category, group = issue
         delta["issue_" + category] = delta[group] = 1
+        if category == "PASTE_UNCONFIRMED" and group == "guard_stops":
+            delta["paste_preflight_stops"] = 1
     with _stats_lock:
         _accumulate(delta)
 
@@ -241,7 +260,7 @@ _REQUIRED = ("calls", "batches", "images", "issues", "status_calls")
 
 def _summary(values, brief):
     # A local heuristic only. Model-reported vision tokens stay separate.
-    for name in _REQUIRED:
+    for name in (_REQUIRED if brief else _METRIC_KEYS):
         values.setdefault(name, 0)
     size = values.get("request_utf8_bytes", 0) + values.get("response_utf8_bytes", 0)
     values["text_tokens_estimate"] = (size + 2) // 3
@@ -250,27 +269,44 @@ def _summary(values, brief):
     return values
 
 
+_METRIC_KEYS = (
+    "status_calls", "responses", "request_utf8_bytes", "response_utf8_bytes", "image_bytes",
+    "guard_stops", "dispatched_unconfirmed", "faults", "paste_linked_grid",
+    "confirmed_rejections", "paste_preflight_stops", "excel_paste_rejected", "excel_paste_prompts",
+    "formula_bar", "formula_bar_rechecks", "paste_selection_rechecks",
+    "clipboard_preflight_rechecks", "paste_grid_settles",
+    "explorer_renames", "rename_rechecks", "rename_unconfirmed",
+    "vision_requests", "vision_cache_hits", "vision_upload_bytes", "vision_429",
+    "vision_timeouts", "vision_usage_reports", "vision_prompt_tokens",
+    "vision_completion_tokens", "vision_total_tokens",
+    "calls", "batches", "images", "issues", "tool_ms", "resumes", "timeouts",
+    "restores", "parent_returns", "virtual_clicks", "virtual_double_clicks",
+    "paste_verified", "paste_unverified", "paste_rejected", "clipboard_restore_skipped",
+    "menu_steps", "context_stops", "auto_returns", "return_delay_ms", "view_polls",
+    "frame_retries", "vision_calls", "vision_fallbacks", "vision_errors", "return_failures",
+    "formula_exact", "formula_presence", "paste_focus_rechecks",
+    "ribbon_stops", "ribbon_resets", "excel_conflicts", "excel_instances", "sheet_renames", "excel_redraws",
+    "chart_grid_navigation", "chart_grid_returns",
+    "paste_readback_rechecks", "paste_readback_recoveries", "paste_foreground_recoveries",
+    "paste_after_dispatch_unconfirmed", "clipboard_busy_rechecks",
+)
+
+
+def _metrics_locked(brief):
+    values = {key: _counts[key] for key in _METRIC_KEYS}
+    values.update((k, v) for k, v in _counts.items() if k.startswith("issue_"))
+    return _summary(values, brief)
+
+
 def metrics(*, brief=False):
     with _stats_lock:
-        values = {key: _counts[key] for key in (
-            "status_calls", "responses", "request_utf8_bytes", "response_utf8_bytes", "image_bytes",
-            "guard_stops", "dispatched_unconfirmed", "faults", "paste_linked_grid",
-            "explorer_renames", "rename_rechecks", "rename_unconfirmed",
-            "vision_requests", "vision_cache_hits", "vision_upload_bytes", "vision_429",
-            "vision_timeouts", "vision_usage_reports", "vision_prompt_tokens",
-            "vision_completion_tokens", "vision_total_tokens",
-            "calls", "batches", "images", "issues", "tool_ms", "resumes", "timeouts",
-            "restores", "parent_returns", "virtual_clicks", "virtual_double_clicks",
-            "paste_verified", "paste_unverified", "paste_rejected", "clipboard_restore_skipped",
-            "menu_steps", "context_stops", "auto_returns", "return_delay_ms", "view_polls",
-            "frame_retries", "vision_calls", "vision_fallbacks", "vision_errors", "return_failures",
-            "formula_exact", "formula_presence", "paste_focus_rechecks",
-            "ribbon_stops", "ribbon_resets", "excel_conflicts", "excel_instances", "sheet_renames", "excel_redraws",
-            "chart_grid_navigation", "chart_grid_returns",
-            "paste_readback_rechecks", "paste_readback_recoveries", "paste_foreground_recoveries",
-            "paste_after_dispatch_unconfirmed", "clipboard_busy_rechecks",
-            *(k for k in _counts if k.startswith("issue_")))}
-        return _summary(values, brief)
+        return _metrics_locked(brief)
+
+
+def status_metrics(*, brief=False):
+    """Take both views under the same lock, including during concurrent calls."""
+    with _stats_lock:
+        return _metrics_locked(brief), _task_locked(brief)
 
 
 def compact():

@@ -35,13 +35,13 @@ async def main():
 
         try:
             info = await status(start_task=True)
-            assert info["build"].endswith("r9") and info["cooperative"] and info["pointer_mode"] == "virtual"
+            assert info["build"].endswith(os.getenv("TEST_BUILD", "r10")) and info["cooperative"] and info["pointer_mode"] == "virtual"
             assert info["timing"]["wait_mode"] == "intervention"
             if info["state"] != "ready":
                 print("Not started", info["state"], flush=True)
                 return
             root = tk.Tk()
-            title = "Windows MCP  ·  r9 协作验证  " + uuid.uuid4().hex[:5]
+            title = "Windows MCP  ·  r10 协作验证  " + uuid.uuid4().hex[:5]
             root.title(title)
             root.configure(bg="#11233e")
             root.geometry(f"760x340+{max(0,(root.winfo_screenwidth()-760)//2)}+"
