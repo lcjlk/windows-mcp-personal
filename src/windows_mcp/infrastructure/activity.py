@@ -54,7 +54,18 @@ _counts = Counter()
 _baseline = None
 _task_id = 0
 _task_since = 0.0
+_task_limit = None
 _request = contextvars.ContextVar("mcp_metrics", default=None)
+
+
+@dataclass(frozen=True)
+class _TaskLimit:
+    seconds: int
+    deadline: float
+
+    def expired(self):
+        # A new task must not grant time to a worker from the old task.
+        return self is not _task_limit or time.monotonic() >= self.deadline
 
 
 @dataclass
@@ -63,6 +74,8 @@ class _Request:
 
     request_bytes: int
     task_id: int | None = None
+    desktop_op: bool = False
+    limit: _TaskLimit | None = None
 
 
 def _json_bytes(value):
@@ -78,6 +91,8 @@ def _received(name, req):
         if req.task_id is not None:
             return
         req.task_id = _task_id
+        if name != "ControlStatus":
+            req.limit = _task_limit
         _counts["request_utf8_bytes"] += req.request_bytes
     _counts["calls"] += 1
     if name == "Batch":
@@ -111,11 +126,14 @@ def leave_call(token, name, result=None, error=None):
         _request.reset(token)
 
 
-def _start_task():
-    global _baseline, _task_id, _task_since
+def _start_task(timeout_seconds=None):
+    global _baseline, _task_id, _task_since, _task_limit
+    now = time.monotonic()
+    limit = _TaskLimit(timeout_seconds, now + timeout_seconds) if timeout_seconds is not None else None
     _baseline = _counts.copy()
     _task_id += 1
-    _task_since = time.monotonic()
+    _task_since = now
+    _task_limit = limit
 
 
 def start_task():
@@ -123,13 +141,35 @@ def start_task():
         _start_task()
 
 
-def status_requested(start):
+def status_requested(start, timeout_seconds=None):
     # Start only after FastMCP validates arguments. Include the current request
     # in the snapshot. Its response size becomes known on the next call.
     with _stats_lock:
         if start:
-            _start_task()
+            _start_task(timeout_seconds)
         _received("ControlStatus", _request.get())
+
+
+def request_limit():
+    req = _request.get()
+    return req.limit if req else None
+
+
+def task_expired():
+    """For the idle ownership watchdog only. Workers check their pinned limit."""
+    limit = _task_limit
+    return limit is not None and limit.expired()
+
+
+def check_task_deadline():
+    limit = request_limit()
+    if limit is not None and limit.expired():
+        from windows_mcp.desktop.control import ControlBlocked
+        from windows_mcp.desktop.control_context import get_step_count
+        raise ControlBlocked("TASK_TIMEOUT", {
+            "state": "expired", "executed_steps": get_step_count(),
+            "reason": "[TASK_TIMEOUT] 任务时限已到或旧任务已结束。停止操作，勿重放或自动重置，ControlStatus(release=true) 后汇报。",
+        })
 
 
 def task_metrics(*, brief=False):
@@ -141,8 +181,13 @@ def _task_locked(brief):
     if _baseline is None:
         return None
     delta = {k: v - _baseline[k] for k, v in _counts.items()}
-    return {"id": _task_id, "elapsed_ms": round((time.monotonic() - _task_since)*1000),
-            "metrics": _summary(delta, brief)}
+    now = time.monotonic()
+    result = {"id": _task_id, "elapsed_ms": round((now - _task_since)*1000),
+              "metrics": _summary(delta, brief)}
+    if _task_limit is not None:
+        result.update(timeout_seconds=_task_limit.seconds, expired=now >= _task_limit.deadline,
+                      remaining_ms=max(0, round((_task_limit.deadline - now)*1000)))
+    return result
 
 
 def _accumulate(delta):
@@ -160,6 +205,8 @@ def count(event, amount=1):
 
 
 _GUARDS = (
+    "TASK_TIMEOUT",
+    "QUERY_LIMIT", "EXCEL_RECOVERY_GUARD", "CELL_SELECTION_UNCONFIRMED",
     "USER_CONTROL", "TAKEOVER_PENDING", "CONTROL_DENIED", "PHYSICAL_INPUT_HELD",
     "CONTROL_PREEMPTED", "ESC_ABORT", "CANCELLED", "FOCUS_TIMEOUT", "EXCEL_PASTE_PROMPT", "PASTE_UNCONFIRMED",
     "CONTEXT_LOST", "POPUP_FOCUS", "VIEW_MISMATCH", "FOCUS_CHANGED", "TARGET_CHANGED",
@@ -235,6 +282,10 @@ def _record_response(name, result, completed, code=None):
     issue = _issue(name, first or "", completed, code)
     delta = dict(responses=1, response_utf8_bytes=text_bytes, images=images,
                  image_bytes=image_bytes, issues=int(bool(issue)))
+    request = _request.get()
+    if not issue and (name in {"Click", "Type", "Shortcut", "Scroll", "App", "Move"}
+                      or (name == "Batch" and request and request.desktop_op)):
+        delta["desktop_actions"] = 1
     if issue:
         category, group = issue
         delta["issue_" + category] = delta[group] = 1
@@ -270,6 +321,7 @@ def _summary(values, brief):
 
 
 _METRIC_KEYS = (
+    "desktop_actions", "query_hints", "query_stops",
     "status_calls", "responses", "request_utf8_bytes", "response_utf8_bytes", "image_bytes",
     "guard_stops", "dispatched_unconfirmed", "faults", "paste_linked_grid",
     "confirmed_rejections", "paste_preflight_stops", "excel_paste_rejected", "excel_paste_prompts",
@@ -377,7 +429,18 @@ def begin(tool):
     return _current.set(state)
 
 
+_DESKTOP_OPS = frozenset({
+    "click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
+    "shortcut", "type", "paste", "select_cell", "rename_sheet", "rename_item", "exit_chart",
+    "switch", "ensure_window", "drag", "move", "scroll",
+})
+
+
 def step(op, completed, total):
+    # A read-only Batch (including a long wait) must not renew the search budget.
+    req = _request.get()
+    if req is not None and op in _DESKTOP_OPS:
+        req.desktop_op = True
     state = _current.get()
     if state and state[-1] == "running":
         state[1:4] = [_LABELS.get(op, _LABELS.get(str(op).capitalize(), "执行操作")), completed, total]
@@ -386,8 +449,7 @@ def step(op, completed, total):
 
 def nested(op):
     state = _current.get()
-    if state:
-        step(op, state[2], state[3])
+    step(op, state[2] if state else 0, state[3] if state else 0)
 
 
 def finish(token, result=None, *, failed=False):

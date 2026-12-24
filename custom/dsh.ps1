@@ -86,6 +86,7 @@ if ($Observe) { $options += '-Observe' }
 if ($LASTEXITCODE) { throw 'Export failed.' }
 Write-Host '[3/4] Checking the DSH stdio profile and tool list'
 $options = @()
+if ($Observe) { $options += '--observe' }
 if ($Apply) { $options += '--apply' }
 & "$root\.venv\Scripts\python.exe" -X utf8 "$PSScriptRoot\dsh_profile.py" $profileRoot $export $version $profileHash @options
 exit $LASTEXITCODE

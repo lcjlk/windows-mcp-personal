@@ -29,6 +29,7 @@ from windows_mcp.desktop import window_capture
 
 from windows_mcp import uia
 from windows_mcp.desktop import virtual_pointer as vp
+from windows_mcp.infrastructure import activity
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,7 @@ class EscapeGuard:
     def check(self) -> None:
         if self.pressed():
             raise EscapeAbortedError("[ESC_ABORT] 检测到按下 Esc，已立即停止屏幕控制。")
+        activity.check_task_deadline()
 
 
 escape_guard = EscapeGuard()

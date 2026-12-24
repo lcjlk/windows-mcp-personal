@@ -294,7 +294,8 @@ def cancel_pending():
             _pending = None
 
 
-def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=None, serial=None, armed=None):
+def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=None, serial=None, armed=None,
+                     limit=None):
     from windows_mcp.desktop.control import escape_since
     """No task, tool arguments or replay callback are retained."""
     global _pending, _returned_host
@@ -319,7 +320,7 @@ def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=N
         return True
 
     def still_valid():
-        if stop.is_set() or (cancelled is not None and cancelled.is_set()):
+        if stop.is_set() or (cancelled is not None and cancelled.is_set()) or (limit and limit.expired()):
             return False
         if target is None:
             return True
@@ -331,6 +332,8 @@ def _wait_for_client(client, stop, order=None, target=None, delay=0, cancelled=N
             if order is not None and operation_queue.shared().superseded(order):
                 return
             if escape_since(serial):
+                return
+            if limit and limit.expired():
                 return
             fg = gui.GetForegroundWindow()
             if fg == client.hwnd or not gui.IsWindow(client.hwnd):
@@ -405,7 +408,8 @@ def defer_return(client, *, target=None, delay=0):
         _pending = stop
     threading.Thread(
         target=_wait_for_client,
-        args=(client, stop, operation_queue.ticket(), target, delay, activity.cancel_flag.get(), serial, armed),
+        args=(client, stop, operation_queue.ticket(), target, delay, activity.cancel_flag.get(), serial, armed,
+              activity.request_limit()),
         daemon=True, name="MCP delayed return"
     ).start()
 

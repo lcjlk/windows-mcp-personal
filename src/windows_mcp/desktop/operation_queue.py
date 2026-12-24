@@ -165,12 +165,12 @@ class Queue:
         try:
             original = target() if queued and target else None
             while True:
-                if queued:
-                    get_controller().checkpoint_current()
                 if activity.cancelled():
                     raise QueueError("[CANCELLED] No input sent.")
                 if (escape_since(serial) if serial is not None else win32api.GetAsyncKeyState(27) & 0x8000):
                     self.abort_waiters()
+                elif queued:
+                    get_controller().checkpoint_current()
                 with self.locked():
                     last, aborted, _ = _HEADER.unpack_from(self.data)
                     if order <= aborted:
@@ -187,6 +187,7 @@ class Queue:
                 raise QueueError("[TARGET_CHANGED] 排队期间目标已变化，请重新读取窗口。")
             if activity.cancelled():
                 raise QueueError("[CANCELLED] No input sent.")
+            activity.check_task_deadline()
             token = _current.set(order)
             try:
                 yield

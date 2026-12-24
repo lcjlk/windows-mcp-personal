@@ -4,6 +4,8 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+from windows_mcp.infrastructure import activity
+
 
 def save_screenshot(screenshot_bytes: bytes | None, save_path: str) -> str:
     """Write the returned PNG to *save_path* and return the absolute file path.
@@ -25,8 +27,10 @@ def save_screenshot(screenshot_bytes: bytes | None, save_path: str) -> str:
         path = path / f"screenshot-{stamp}.png"
     elif path.suffix.lower() != ".png":
         path = path.with_name(path.name + ".png")
+    activity.check_task_deadline()
     path.parent.mkdir(parents=True, exist_ok=True)
     # "xb" refuses to replace a file that is already there.
+    activity.check_task_deadline()
     with open(path, "xb") as file:
         file.write(screenshot_bytes)
     return str(path.resolve())

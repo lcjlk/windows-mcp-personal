@@ -467,16 +467,19 @@ def register(
         from windows_mcp.desktop.control import get_controller, physical_escape_serial, escape_since
         from windows_mcp.infrastructure import activity
         serial = physical_escape_serial()
-        if serial is None:
+        if serial is None and activity.request_limit() is None:
             time.sleep(duration)
         else:
             deadline = time.monotonic() + duration
-            while (remaining := deadline - time.monotonic()) > 0:
-                if escape_since(serial):
+            while True:
+                if serial is not None and escape_since(serial):
                     return "[ESC_ABORT] 用户急停。"
                 if activity.cancelled():
                     return "[CANCELLED] 等待已取消。"
                 get_controller().checkpoint_current()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 time.sleep(min(.025, remaining))
         seconds = str(duration).removesuffix(".0")
         return f"Waited for {seconds} seconds."
@@ -566,12 +569,12 @@ def register(
                     f"{last_detail}{failed_suffix}."
                 )
             pause = min(interval, remaining)
-            if serial is None:
+            if serial is None and activity.request_limit() is None:
                 time.sleep(pause)
             else:
                 until = time.monotonic() + pause
                 while (rest := until - time.monotonic()) > 0:
-                    if activity.cancelled() or escape_since(serial):
+                    if activity.cancelled() or (serial is not None and escape_since(serial)):
                         break
                     get_controller().checkpoint_current()
                     time.sleep(min(.025, rest))

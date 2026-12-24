@@ -1,9 +1,12 @@
 """Human takeover and independent cross-process desktop queue status."""
 
 import os
+from typing import Annotated
 
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
+from windows_mcp.desktop.ai_client import family
 from windows_mcp.desktop.control import get_controller
 from windows_mcp.infrastructure import activity
 from windows_mcp.infrastructure.thread_affinity import uia_worker_status
@@ -56,8 +59,14 @@ def register(mcp, *, get_desktop, get_analytics):
             openWorldHint=False,
         ),
     )
-    def control_status_tool(release: bool = False, start_task: bool = False, details: bool = False) -> dict:
-        activity.status_requested(start_task)
+    def control_status_tool(
+        release: bool = False, start_task: bool = False, details: bool = False,
+        task_timeout_seconds: Annotated[int, Field(strict=True, gt=0, le=2**53-1)] | None = None,
+    ) -> dict:
+        if task_timeout_seconds is not None:
+            if not start_task or family(os.getenv("WINDOWS_MCP_CLIENT", "")) != "deepseek":
+                raise ValueError("task_timeout_seconds 仅限 DSH 专用进程开启新任务时配合 start_task=true 使用。")
+        activity.status_requested(start_task, task_timeout_seconds)
         controller = get_controller()
         status = controller.release() if release else controller.status()
         worker = uia_worker_status()
@@ -76,7 +85,7 @@ def register(mcp, *, get_desktop, get_analytics):
         totals, task = activity.status_metrics(brief=brief)
         report = {
             **status,
-            "build": "coop-3.15.8-r10",
+            "build": "coop-3.15.8-r11-dsh-dev",
             "vision": vision.status(),
             "task": task,
             "consent_countdown_seconds": getattr(controller, "consent_countdown_seconds", None),

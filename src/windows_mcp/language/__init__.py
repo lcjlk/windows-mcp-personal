@@ -23,6 +23,7 @@ registers. ``tools`` maps a tool name to ``{"description": ..., "params":
 import ctypes
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from importlib import resources
 
@@ -164,7 +165,7 @@ _VIRTUAL_ZH = {
     "DisplayInventory": "列显示器范围、工作区、DPI 和缩放。",
     "Snapshot": "全局控件树，浏览器用 use_dom。use_vision 需 window。",
     "Screenshot": "仅截指定完整软件窗口，不含提示层。save_path 不覆盖。获外发授权后方可传 hwnd、精确 vision_title 和 vision_query 发送整窗，仅返回观察文字，须复核。",
-    "WindowState": "读窗口增量，query 筛选，按 #编号 和 rev 操作。include_screenshot 附图，显式 diff=true 省同图，false 强制全量。保存或双击前单传 excel_name=文件名.xlsx 查重名。",
+    "WindowState": "读窗口增量，query 筛选，按 #编号 和 rev 操作。partial 可能漏项，勿逐格换词轮询。include_screenshot 附图，diff=true 省同图，false 强制全量。保存或双击前单传 excel_name=文件名.xlsx 查重名。",
     "Click": "loc=[x,y] 或 Snapshot 的 label。列表项 clicks=2 默认打开。",
     "Type": "loc 或 label 填值，覆盖用 clear=true，插入用 caret_position=start/end。核实后另行回车。",
     "Move": "按 loc 或 label 标记虚拟指针。",
@@ -173,13 +174,39 @@ _VIRTUAL_ZH = {
     "Wait": "等待秒数，可用小数。",
     "WaitFor": "等 text_exists、active_window、element_exists、element_enabled 或 focused_element，传 text 或 window_name。",
     "Batch": (
-        "绑定唯一 window。steps 用操作对象或嵌套 shortcut 组。click_idx(index,rev)，跨窗 switch(name)，同进程弹窗或改名接 await_window(name=完整标题)，关闭接 await_parent。"
-        "return_state 取增量，state_query 筛选，details 详报。paste 默认回读，expected_sheet/expected_cell 限起点，expected_before 核原值，expected_results 按行核结果，strict_formulas 核原文，bar 仅核起点。"
+        '绑定唯一 window。steps 为操作及 shortcut 组，如 [{"op":"click_idx","index":5,"rev":2},["enter"]]。跨窗 switch(name)，同进程弹窗或改名接 await_window(name=完整标题)，关闭接 await_parent。'
+        "return_state 取增量，state_query 筛选，details 详报。Excel 用 select_cell 定位再 paste(text) 回读，两步各填 expected_sheet、expected_cell。expected_before 核原值，expected_results 按行核结果，strict_formulas 核原文，bar 仅核起点。"
         "菜单从 alt 整组发送，await_focus 等焦点。rename_item(rename_from,text) 须已进入资源管理器编辑框。rename_sheet(expected_sheet,name) 改表名。"
-        "同名用 Excel /x 后接 await_excel(name=文件名.xlsx)。exit_chart(name=图表对象名,expected_sheet) 返回网格，勿重复插图。截图用 wait_settled 和 expected_sheet。"
+        "同名用 Excel /x 后接 await_excel(name=文件名.xlsx)。exit_chart(name=图表对象名,expected_sheet) 返回网格，勿重复插图。顶层 expected_sheet 仅验截图，可配 wait_settled。"
         "CONTEXT_LOST 后重新观察。save_recipe 会覆盖，管理员操作须授权。"
     ),
 }
+
+
+# DSH loads tools on demand. Leave the wire schemas intact. Include a concrete
+# step shape on Batch itself so it survives lazy loading without a full catalog.
+_DSH_ZH = {
+    **_VIRTUAL_ZH,
+    "ControlStatus": "start_task=true 开始计数，可同时给正整数 task_timeout_seconds。details=true 详报，release=true 归还。",
+    "WindowState": "window 用 hwnd:编号。partial 可能漏项。勿逐格轮询，QUERY_LIMIT 仅核对一次整窗或释放。include_screenshot=true 附图。excel_name 单传查重。",
+    "Click": "loc=[x,y] 或 Snapshot 的 label。列表项 clicks=2 打开。",
+    "Type": "须给 loc 或 label。当前焦点用 Batch 的 paste。",
+    "Snapshot": "全局控件树。图像须指定 window。",
+    "Batch": (
+        '绑定 window。steps 如 [{"op":"click_idx","index":5,"rev":2},["enter"]]，按键用 shortcut。'
+        "switch(name) 切窗，弹窗 await_window(name)，关闭后 await_parent。"
+        "Excel 先 select_cell 再 paste(text)，各步填 expected_sheet 和 expected_cell。顶层表名仅验截图。"
+        "expected_before 核原值，expected_results 按行，strict_formulas 核原文。"
+        "rename_sheet 改表名，exit_chart 回网格。已派发勿重放。save_recipe 会覆盖，管理员操作须授权。"
+    ),
+}
+
+_DSH_RULES = (
+    "先 WindowState，变化刷新编号。连续动作合并 Batch，中间批 return_to_client=false。等待用 WaitFor。"
+    "仅截指定完整软件窗口，按 Origin、Scale 换算。虚拟指针仅前台，禁悬停、拖拽、右键。"
+    "破坏性操作先确认。恢复文件交用户处理。共享键鼠，静默3秒，单轮15秒，空闲8秒返回。"
+    "ESC_ABORT、用户接管或超时立即停手勿重试。TASK_TIMEOUT 禁自动重置。结束或等用户前 ControlStatus(release=true)。"
+)
 
 
 async def apply(mcp, text: Text) -> None:
@@ -188,17 +215,22 @@ async def apply(mcp, text: Text) -> None:
     Tools removed by the tool filter are not registered, so they are skipped.
     """
     from windows_mcp.desktop import virtual_pointer
+    from windows_mcp.desktop.ai_client import family
     from windows_mcp.infrastructure.activity import compact
 
     brief = compact() and text.tag in ("zh-CN", "zh-SG")
     virtual = virtual_pointer.enabled()
     descriptions = _VIRTUAL_ZH if brief and virtual else {}
+    dsh = brief and virtual and family(os.getenv("WINDOWS_MCP_CLIENT", "")) == "deepseek"
     mcp.instructions = text.instructions
-    if brief and virtual:
+    if dsh:
+        descriptions = _DSH_ZH
+        mcp.instructions = _DSH_RULES
+    elif brief and virtual:
         mcp.instructions = (
             '先 WindowState，变化刷新编号，同名用 hwnd:编号。连续用 Batch，如 steps=[["ctrl+home","right"]]，等待用 WaitFor。'
             "仅截 window 完整软件窗口，禁 region/display，按 Origin、Scale 换算。虚拟指针仅前台，禁悬停、拖拽、右键，键盘焦点共享。"
-            "破坏性操作先确认。ESC_ABORT 或用户接管立即停手勿重试，结束或等用户前 ControlStatus(release=true)。"
+            "破坏性操作先确认。文档恢复弹窗交给用户。ESC_ABORT 或用户接管立即停手勿重试，结束或等用户前 ControlStatus(release=true)。"
             "默认静默3秒恢复，每轮上限15秒，超时勿重放。中间批 return_to_client=false，末批默认返回。"
         )
     elif brief:
@@ -227,7 +259,7 @@ async def apply(mcp, text: Text) -> None:
                 else:
                     tool.description += " Images require window; whole application window only."
                     if tool.name == "Batch":
-                        tool.description += " Virtual mode supports await_window(name) for dialogs, await_parent after closing, state_query for matching controls, rename_sheet(expected_sheet, name) on an Excel grid, exit_chart(name, expected_sheet) for the selected chart object, and a final await_excel(name) to confirm a new process after an explicit Excel /x launch."
+                        tool.description += " Virtual mode supports await_window(name) for dialogs, await_parent after closing, state_query for matching controls, rename_sheet(expected_sheet, name) on an Excel grid, select_cell(expected_sheet, expected_cell) for one visible Excel cell, exit_chart(name, expected_sheet) for the selected chart object, and a final await_excel(name) to confirm a new process after an explicit Excel /x launch."
                     if tool.name == "WindowState":
                         tool.description += " Use excel_name alone to check for a same-name workbook before opening or saving."
         if tool.name == "Screenshot" and not (brief and virtual):

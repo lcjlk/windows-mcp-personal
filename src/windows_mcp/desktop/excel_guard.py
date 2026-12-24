@@ -6,6 +6,7 @@ from pathlib import PureWindowsPath
 import re
 import time
 
+import psutil
 import win32gui as gui
 import win32process
 
@@ -163,6 +164,73 @@ def formula_bar(hwnd, pid, cell):
     except (AttributeError, OSError, gui.error, ctypes.COMError, ValueError):
         pass
     return None
+
+
+def _recovery_prompt(hwnd, pid):
+    """Read dialog labels only. Do not trust a selection reported by an earlier click."""
+    pending = [uia.ControlFromHandle(hwnd)]
+    labels = []
+    for _ in range(40):
+        if not pending:
+            break
+        node = pending.pop()
+        if not node or node.ProcessId != pid or node.IsOffscreen:
+            continue
+        if node.ControlTypeName in ("TextControl", "RadioButtonControl"):
+            labels.append((node.Name or "").casefold())
+        elif node.ControlTypeName in ("WindowControl", "PaneControl", "GroupControl", "CustomControl"):
+            children = node.GetChildren()
+            if len(children) > 40:
+                return None
+            pending.extend(reversed(children))
+    text = "".join("".join(labels).replace("&", "").split())
+    if not text or pending:
+        return None
+    return any(marker in text for marker in (
+        "文档恢复", "文件復原", "删除这些文件", "刪除這些檔案", "我想以后查看这些文件",
+        "documentrecovery", "removethefiles.ihavesaved", "iwanttoviewthesefileslater",
+    ))
+
+
+def guard_recovery_dialog(hwnd=None):
+    """Freeze automation at Excel's recovery prompt, including its default button.
+
+    The destructive option can already be selected. Do not try to correct it,
+    submit the dialog, or dismiss it on the user's behalf.
+    """
+    if hwnd is None:
+        hwnd = gui.GetForegroundWindow()
+    if not hwnd:
+        return
+    try:
+        if gui.GetClassName(hwnd) not in ("NUIDialog", "bosa_sdm_XL9", "#32770"):
+            return
+    except (gui.error, OSError):
+        return
+    try:
+        title = gui.GetWindowText(hwnd).strip().casefold()
+        if title not in ("microsoft excel", "excel", "document recovery", "文档恢复", "文件復原"):
+            return
+        owner = gui.GetAncestor(hwnd, 3)
+        pid = focus.window_pid(hwnd)
+        if (not owner or owner == hwnd or gui.GetClassName(owner) != "XLMAIN"
+                or focus.window_pid(owner) != pid):
+            # Some Office builds use a hidden proxy or an ownerless dialog.
+            if psutil.Process(pid).name().casefold() != "excel.exe":
+                return
+        recovery = title not in ("microsoft excel", "excel") or _recovery_prompt(hwnd, pid)
+    except (AttributeError, OSError, gui.error, ctypes.COMError, ValueError, psutil.Error):
+        recovery = None
+    if recovery is False:
+        if gui.GetForegroundWindow() != hwnd or focus.window_pid(hwnd) != pid:
+            raise focus.StopFocus("[FOCUS_CHANGED] Excel 提示窗口已变化，未输入。")
+        return
+    activity.count("excel_recovery_stops")
+    reason = "检测到 Excel 文档恢复提示" if recovery else "无法核实 Excel 提示内容"
+    raise focus.StopFocus(
+        f"[EXCEL_RECOVERY_GUARD] {reason}，未发送输入。可能删除恢复副本，"
+        "请释放控制权让用户处理，勿重试或按回车。"
+    )
 
 
 def paste_alert(hwnd, pid, dialog):

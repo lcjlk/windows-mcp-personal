@@ -164,7 +164,7 @@ async def test_release_and_details_keep_complete_diagnostics(monkeypatch):
     assert end["metrics"]["responses"] == 2
     assert "panel" not in brief["notice"]
     for reply in (full, end):
-        assert reply["build"] == "coop-3.15.8-r10"
+        assert reply["build"] == "coop-3.15.8-r11-dsh-dev"
         assert reply["timing"] == source["timing"]
         assert reply["timing"]["events"][0]["input_times_ms"] == {"move": 0}
         for key in ("vision", "notice", "uia_worker"):

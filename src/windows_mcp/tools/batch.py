@@ -42,7 +42,7 @@ from PIL import Image as PILImage
 from windows_mcp import uia
 from windows_mcp.desktop import control_overlay, recipes as recipe_store
 from windows_mcp.desktop import virtual_pointer as vp
-from windows_mcp.desktop import excel_guard, focus_recovery as focus, paste_verify
+from windows_mcp.desktop import excel_guard, excel_select, focus_recovery as focus, paste_verify
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
 from windows_mcp.desktop.window_access import input_warning, request_pointer, session_request
@@ -108,12 +108,94 @@ def _check_binding(value):
             raise ValueError("窗口句柄须为单个有效十进制 hwnd:编号。")
 
 
+_TEXT_OPS = {"click_text", "invoke_text", "expand_text", "wait_text", "if_text", "while_not_text"}
+_TIMED_OPS = _TEXT_OPS | {"expect", "set_value", "ensure_window", "await_window", "await_parent"}
+_POINTER_OPS = {"reviewed_pointer", "pointer_begin", "pointer_send", "pointer_end"}
+_STEP_OPS = _TEXT_OPS | _POINTER_OPS | {
+    "click", "click_idx", "move", "drag", "scroll", "shortcut", "type", "paste", "set_value",
+    "switch", "ensure_window", "await_window", "await_parent", "await_focus", "await_excel",
+    "expect", "read", "yield", "wait", "rename_item", "rename_sheet", "exit_chart", "select_cell",
+}
+_SHORTCUT_HELP = '{"op":"shortcut","shortcut":"enter"}'
+_PASTE_HELP = '{"op":"paste","text":"…","expected_sheet":"Sheet1","expected_cell":"A1"}'
+_INDEX_HELP = '{"op":"click_idx","index":5,"rev":2}'
+
+
+def _missing_op_hint(step):
+    # Never interpolate a user's unparsed values into repair instructions.
+    if "key" in step or "shortcut" in step:
+        return _SHORTCUT_HELP
+    if "paste" in step or "text" in step:
+        return _PASTE_HELP
+    if "click_idx" in step or "index" in step:
+        return _INDEX_HELP
+    return '{"op":"wait","duration":0.2}'
+
+
+def _check_step_fields(item, path, previous, depth):
+    """Check static dispatch requirements for the whole batch, including nested branches."""
+    op = item["op"]
+    if op not in _STEP_OPS:
+        hint = f"按键用 {_SHORTCUT_HELP}。" if op in {"key", "hotkey", "press"} else "请查看 Batch 支持的操作。"
+        raise ValueError(f"{path} 不支持此 op。{hint}")
+    if op in _POINTER_OPS and depth:
+        raise ValueError(f"{path} 管理员指针操作仅支持独立请求。")
+    if op in {"ensure_window", "switch", "await_window"}:
+        name = item.get("name") or (item.get("window") if op != "await_window" else None)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f'{path} {op} 需要 name，如 {{"op":"{op}","name":"窗口标题"}}。')
+        if op == "await_window" and "|" in name:
+            raise ValueError(f"{path} await_window 需要单个完整窗口标题或 hwnd:编号。")
+    if op in _TEXT_OPS and (item.get("text") is None or not str(item["text"]).strip()):
+        raise ValueError(f'{path} {op} 需要 text，如 {{"op":"{op}","text":"控件名"}}。')
+    if op == "expect" and not any(str(item.get(k) or "").strip() for k in ("text", "absent")):
+        raise ValueError(f"{path} expect 需要 text 或 absent。")
+    if op in {"click_idx", "set_value"}:
+        for field in ("index", "rev"):
+            value = item.get(field)
+            if value is None and (field == "rev" or op == "set_value"):
+                continue
+            if not re.fullmatch(r"[0-9]+", str(value).strip()):
+                hint = f"参考 {_INDEX_HELP}。" if op == "click_idx" else ""
+                raise ValueError(f"{path} {op} 需要非负整数 {field}。{hint}")
+    if op == "set_value":
+        if "value" not in item or (item.get("index") is None and item.get("loc") is None
+                                   and not any(item.get(k) for k in ("name", "text", "target"))):
+            raise ValueError(f"{path} set_value 需要 value 和 index、target、name、text 或 loc。")
+    if op in {"click", "drag", "move", "type"} or (
+            op in {"set_value", "paste", "scroll"} and item.get("loc") is not None):
+        _parse_point(item.get("loc"), f"{path}.loc")
+    if op == "drag" and item.get("from_loc") is not None:
+        _parse_point(item["from_loc"], f"{path}.from_loc")
+    if op in {"click", "click_idx", "click_text", "invoke_text"}:
+        if str(item.get("button", "left")).lower() not in {"left", "right", "middle"}:
+            raise ValueError(f"{path} button 仅支持 left、right、middle。")
+        if not re.fullmatch(r"[0-3]", str(item.get("clicks", 1)).strip()):
+            raise ValueError(f"{path} clicks 需要 0~3 的整数。")
+    if op in _TIMED_OPS:
+        _parse_wait(item.get("timeout"))
+    if op == "while_not_text":
+        _parse_wait(item.get("wait_between"))
+        try:
+            limit = int(item.get("max_iters", 8))
+        except (ValueError, TypeError, OverflowError):
+            limit = 0
+        if not 1 <= limit <= _MAX_WHILE_ITERS:
+            raise ValueError(f"{path} max_iters 必须在 1~{_MAX_WHILE_ITERS} 之间。")
+    if op == "select_cell":
+        excel_select.check_step(item)
+    if op == "paste" and previous and previous["op"] == "select_cell":
+        if any(previous[field] != item.get(field) for field in ("expected_sheet", "expected_cell")):
+            raise ValueError(f"{path} paste 须与前一步 select_cell 的 expected_sheet 和 expected_cell 一致。")
+
+
 def _parse_steps(
     value: list[dict[str, Any]] | str,
     *,
     allow_empty: bool = False,
     max_steps: int = _MAX_BATCH_STEPS,
     depth: int = 0,
+    template: bool = False,
 ) -> list[dict[str, Any]]:
     parsed = json.loads(value) if isinstance(value, str) else value
     if not isinstance(parsed, list) or (not allow_empty and not parsed):
@@ -144,7 +226,7 @@ def _parse_steps(
         if op_raw is None:
             op_raw = step.get("action")
         if not isinstance(op_raw, str) or not op_raw.strip():
-            raise ValueError(f"第 {idx + 1} 步格式无效：缺少字符串 'op'（或 'action'）。")
+            raise ValueError(f"{path} 缺少字符串 op 或 action。如 {_missing_op_hint(step)}。")
         item = dict(step)
         item["op"] = op_raw.strip().lower()
         _check_binding(item.get("window"))
@@ -168,13 +250,13 @@ def _parse_steps(
             if item.keys() - {"op", "action", "expected_sheet", "name"}:
                 raise ValueError("rename_sheet 只接受 expected_sheet 和 name。")
         if item["op"] == "type" and item.get("loc") is None:
-            raise ValueError(f"{path} type 需要 loc=[x,y]。当前焦点请用 paste。")
+            raise ValueError(f'{path} type 需要 loc=[x,y]。当前焦点用 {{"op":"paste","text":"…"}}。')
         if item["op"] == "shortcut":
             from windows_mcp.desktop.service import _shortcut_to_vks
             try:
                 _shortcut_to_vks(str(item.get("shortcut", "")).strip())
-            except ValueError as exc:
-                raise ValueError(f"{path} 快捷键无效: {exc}") from exc
+            except ValueError:
+                raise ValueError(f"{path} 快捷键无效。参考 {_SHORTCUT_HELP}。") from None
         if item["op"] == "await_focus":
             if not any(item.get(k) for k in ("class_name", "automation_id", "control_type", "name")):
                 raise ValueError("await_focus 需要至少一个焦点目标条件。")
@@ -200,8 +282,8 @@ def _parse_steps(
             for flag in ("require_verified", "clear", "press_enter"):
                 if flag in item:
                     _as_bool(item[flag], flag)
-            if not str(item.get("text", "")) or "\x00" in str(item["text"]):
-                raise ValueError("paste 需要非空、不含 NUL 的文本。")
+            if item.get("text") is None or not str(item["text"]) or "\x00" in str(item["text"]):
+                raise ValueError(f"{path} paste 需要非空、不含 NUL 的文本。参考 {_PASTE_HELP}。")
         for param in ("duration", "wait_after"):
             if param in item:
                 _parse_wait(item[param])
@@ -213,9 +295,12 @@ def _parse_steps(
         for key in children:
             if item.get(key):
                 try:
-                    item[key] = _parse_steps(item[key], max_steps=_MAX_NESTED_STEPS, depth=depth+1)
+                    item[key] = _parse_steps(item[key], max_steps=_MAX_NESTED_STEPS, depth=depth+1,
+                                             template=template)
                 except ValueError as exc:
                     raise ValueError(f"steps[{idx}].{key}: {exc}") from exc
+        if not template:
+            _check_step_fields(item, path, normalized[-1] if normalized else None, depth)
         normalized.append(item)
     return normalized
 
@@ -236,7 +321,10 @@ def _parse_wait(value: Any, default: float = _DEFAULT_WAIT_AFTER) -> float:
         return default
     if isinstance(value, bool):
         raise ValueError("wait_after / duration 必须是数字。")
-    seconds = float(value)
+    try:
+        seconds = float(value)
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError("等待时间必须是数字。") from None
     if not math.isfinite(seconds) or seconds < 0 or seconds > _MAX_WAIT_SECONDS:
         raise ValueError(f"等待时间必须在 0 到 {_MAX_WAIT_SECONDS} 秒之间。")
     return seconds
@@ -979,6 +1067,12 @@ def _run_step(
     _charge_op(cfg, 1)
     if op != "wait":
         cfg.pop("verified_cell", None)
+    if op in {"click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
+              "paste", "select_cell", "rename_item", "rename_sheet", "exit_chart", "type",
+              "shortcut", "scroll", "drag", "move"}:
+        excel_guard.guard_recovery_dialog()
+    if op not in {"wait", "paste"}:
+        cfg.pop("cell_anchor", None)
 
     if op not in ("wait", "shortcut"):
         cfg.pop("excel_ribbon", None)
@@ -1001,7 +1095,7 @@ def _run_step(
         return _await_window(cfg, step)
 
     if op in {"click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
-              "paste", "rename_item", "type", "shortcut", "scroll", "drag", "move"}:
+              "paste", "select_cell", "rename_item", "type", "shortcut", "scroll", "drag", "move"}:
         if vp.enabled():
             vp.check_buttons()
         fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
@@ -1016,6 +1110,15 @@ def _run_step(
         warning = input_warning(dest)
         if warning or not fg or fg != dest:
             raise _BatchYield(warning or "[FOCUS_CHANGED] 目标窗口未在前台，未派发输入。")
+
+    if op == "select_cell":
+        session = cfg.get("focus")
+        if not session or not session.target or not bound or cfg.get("menu"):
+            raise focus.StopFocus("[CONTEXT_LOST] select_cell 需要虚拟模式和唯一 window。")
+        result = excel_select.select(session, dest, step)
+        cfg["cell_anchor"] = (dest, step["expected_sheet"], step["expected_cell"])
+        owner.record_step_current()
+        return result
 
     if op == "ensure_window":
         name = str(step.get("name") or step.get("window") or "").strip()
@@ -1581,11 +1684,14 @@ def _run_step(
         return f"wait_text({query!r}@{hit['x']},{hit['y']},{hit['source']})"
 
     if op in ("paste", "rename_item"):
+        anchor = cfg.pop("cell_anchor", None)
+        if anchor and anchor != (dest, step.get("expected_sheet"), step.get("expected_cell")):
+            raise focus.StopFocus("[CONTEXT_LOST] paste 步骤须与 select_cell 的窗口、表名及地址一致。")
         if cfg.get("focus") and owner.shared_input_at != cfg["focus"].last_input:
             raise focus.StopFocus("[FOCUS_CHANGED] 粘贴前检测到用户输入，未写入。")
         if cfg.get("lost_context") and step.get("loc") is None and not (
                 step.get("expected_sheet") and step.get("expected_cell")):
-            raise focus.StopFocus("[CONTEXT_LOST] 焦点恢复后请先确认粘贴起点。")
+            raise focus.StopFocus("[CONTEXT_LOST] 未粘贴。先核对焦点，Excel 的 paste 步内须同时指定 expected_sheet、expected_cell。")
         if op == "rename_item":
             from windows_mcp.desktop import explorer_rename
             if not cfg.get("focus") or not bound or cfg.get("lost_context") or cfg.get("menu"):
@@ -1981,7 +2087,7 @@ def register(mcp, *, get_desktop, get_analytics):
             raw_steps_template = rec["steps"]
             parsed_steps = _parse_steps(recipe_store.apply_recipe_vars(rec["steps"], vars_dict))
         elif steps is not None:
-            raw_parsed = _parse_steps(steps)
+            raw_parsed = _parse_steps(steps, template=recipe_vars is not None)
             raw_steps_template = raw_parsed
             if recipe_vars is not None:
                 vars_dict = json.loads(recipe_vars) if isinstance(recipe_vars, str) else dict(recipe_vars)
@@ -2001,7 +2107,7 @@ def register(mcp, *, get_desktop, get_analytics):
         _check_binding(win_bind)
         _check_binding(expect_window)
         if expected_sheet is not None and (not expected_sheet.strip() or not (want_shot or save_path)):
-            raise ValueError("expected_sheet 需要工作表名称和截图请求。")
+            raise ValueError(f"顶层 expected_sheet 仅限截图。限定粘贴请移入步骤，如 {_PASTE_HELP}。本批未执行。")
         if want_shot or save_path:
             if not win_bind or parsed_region is not None or parsed_display is not None:
                 raise ValueError("[WINDOW_ONLY] 截图须指定 window，禁止 region/display。尚未执行步骤。")

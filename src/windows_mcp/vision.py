@@ -429,6 +429,7 @@ def observe(window, title, query):
         return "[VISION_ERROR] 未启用，请运行 Setup-Vision.cmd。"
     serial = control.physical_escape_serial()
     cancel = activity.cancel_flag.get()
+    limit = activity.request_limit()
     stop = threading.Event()
 
     def cancelled():
@@ -449,18 +450,24 @@ def observe(window, title, query):
             if window_capture.inspect_window(target.key[0]) != target:
                 return "[VISION_ERROR] 窗口变化，未发送。"
     except Exception:
-        return (
-            "[ESC_ABORT] 已停止。" if cancelled() else "[VISION_ERROR] 无法确认完整窗口，未发送。"
-        )
+        if cancelled():
+            return "[ESC_ABORT] 已停止。"
+        activity.check_task_deadline()
+        return "[VISION_ERROR] 无法确认完整窗口，未发送。"
 
     # Poll the network worker so that cancellation does not wait on a socket.
     # The worker cannot operate the desktop and receives only this one frame.
     result = {}
     done = threading.Event()
 
+    def stop_provider():
+        # The provider thread has no MCP context. Pin the original deadline so a
+        # late response cannot start a fallback request or populate the cache.
+        return cancelled() or (limit is not None and limit.expired())
+
     def run():
         try:
-            result.update(analyze(cfg, cfg.token(), image, query, cancelled=cancelled, scope=scope))
+            result.update(analyze(cfg, cfg.token(), image, query, cancelled=stop_provider, scope=scope))
         except VisionError as exc:
             result["error"] = str(exc)
         except Exception:
@@ -469,6 +476,7 @@ def observe(window, title, query):
             done.set()
 
     # Resolve before entering the provider thread, which has no MCP context.
+    activity.check_task_deadline()
     session = _session_key()
     scope = (target.key, title, serial, activity.client_name.get(), session) if session else None
     activity.count("vision_calls")
@@ -477,6 +485,7 @@ def observe(window, title, query):
     while not done.wait(0.04):
         if cancelled():
             return "[ESC_ABORT] 已停止。"
+        activity.check_task_deadline()
         if time.monotonic() >= deadline:
             stop.set()
             activity.count("vision_timeouts")
@@ -484,6 +493,7 @@ def observe(window, title, query):
             return "[VISION_ERROR] TIMEOUT"
     if cancelled():
         return "[ESC_ABORT] 已停止。"
+    activity.check_task_deadline()
     if "error" in result:
         activity.count("vision_errors")
         return "[VISION_ERROR] " + result["error"]

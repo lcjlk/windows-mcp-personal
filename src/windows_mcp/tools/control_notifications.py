@@ -248,10 +248,25 @@ class ControlToolGate(Middleware):
         name = context.message.name
         if name == "ControlStatus":
             return await call_next(context)
+        from windows_mcp.desktop.control import ControlBlocked
+
+        def check_deadline():
+            try:
+                activity.check_task_deadline()
+            except ControlBlocked as exc:
+                if self.controller.enabled:
+                    state = self.controller.status()
+                    if state["state"] in ("user", "takeover_pending"):
+                        code = "USER_CONTROL" if state["state"] == "user" else "TAKEOVER_PENDING"
+                        raise self._blocked(ControlBlocked(code, state)) from exc
+                raise self._blocked(exc) from exc
+
+        check_deadline()
         if not self.controller.enabled:
             # Explicit opt-out only: a failed enabled controller still fails closed.
             # Keep shared desktop operations serialized, without creating a lease.
             async with self._call_lock:
+                check_deadline()
                 return await call_next(context)
         from windows_mcp.tools.control_policy import requires_control
 
@@ -263,8 +278,6 @@ class ControlToolGate(Middleware):
             return await call_next(context)
         # Waiting behind an already running external command must not hide a
         # user takeover. Poll ownership while waiting, then recheck under lock.
-        from windows_mcp.desktop.control import ControlBlocked
-
         def reject_user_state() -> None:
             status = self.controller.status()
             if status["state"] == "user" and self.ask_consent and self.controller.would_ask():
@@ -286,8 +299,11 @@ class ControlToolGate(Middleware):
                 break
             except asyncio.TimeoutError:
                 reject_user_state()
+                check_deadline()
         try:
+            check_deadline()
             await self._request_consent()
+            check_deadline()
             try:
                 token = await self._begin_call(name)
             except Exception as exc:
@@ -314,6 +330,7 @@ class ControlToolGate(Middleware):
                 # A synchronous indicator failure can invalidate the lease
                 # during begin_call's state notification.
                 self.controller.checkpoint(token)
+                check_deadline()
                 return await call_next(context)
             except Exception as exc:
                 from windows_mcp.desktop.control import ControlBlocked

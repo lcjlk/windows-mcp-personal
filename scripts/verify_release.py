@@ -63,7 +63,10 @@ def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--tag")
     cli.add_argument("--dist", type=Path)
+    cli.add_argument("--dsh-preview", action="store_true")
     args = cli.parse_args()
+    if args.dsh_preview and args.tag:
+        cli.error("A DSH preview must not be tagged as a formal release.")
     head = git("rev-parse", "HEAD").decode().strip()
     version = git("show", "HEAD:VERSION").decode().strip()
     if not VERSION.fullmatch(version) or (args.tag is not None and args.tag != "v" + version):
@@ -93,14 +96,22 @@ def main():
     if required - files.keys():
         raise ValueError("Required files missing")
     if args.dist:
-        archive = args.dist / "Windows-MCP-Personal.zip"
+        root = "Windows-MCP-DSH-r11" if args.dsh_preview else "Windows-MCP-Personal"
+        if args.dsh_preview:
+            required.update({
+                "DSH.cmd", "DSH-START.md", "custom/dsh-tests/02-开发版r11-DSH测试.txt",
+                "custom/settings.json", "custom/doctor.py", "custom/export-clients.ps1",
+                "src/windows_mcp/desktop/excel_select.py", "src/windows_mcp/tools/query_budget.py",
+            })
+            required.update(n for n in files if n.startswith("src/windows_mcp/") and n.endswith((".py", ".json")))
+        archive = args.dist / (root + ".zip")
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         if (args.dist / "SHA256SUMS.txt").read_text().strip() != f"{digest}  {archive.name}":
             raise ValueError("Checksum mismatch")
         with ZipFile(archive) as package:
             seen = set()
             for item in package.namelist():
-                name = item.removeprefix("Windows-MCP-Personal/")
+                name = item.removeprefix(root + "/")
                 if name == item or name in seen or "\\" in name or ".." in name.split("/"):
                     raise ValueError("Invalid path or duplicate file in archive")
                 data = package.read(item)

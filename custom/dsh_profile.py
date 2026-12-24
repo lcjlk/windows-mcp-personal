@@ -17,6 +17,11 @@ import yaml
 
 ENTRY = "mcp-windows-personal"
 PLUGIN = "@deepseek-ai/dsh-mcp-manager/server"
+DSH_BUILD = "coop-3.15.8-r11-dsh-dev"
+OBSERVE_TOOLS = {"WindowState", "DisplayInventory", "ControlStatus"}
+DESKTOP_TOOLS = OBSERVE_TOOLS | {
+    "Batch", "Snapshot", "Screenshot", "Click", "Type", "Move", "Scroll", "Shortcut", "Wait", "WaitFor",
+}
 
 
 class ProfileError(Exception):
@@ -53,6 +58,64 @@ def server_entry(export):
     config.pop("reconnect", None)
     config["toolLoading"] = "on-demand"
     return {"id": ENTRY, "name": PLUGIN, "config": config}
+
+
+async def check_candidate(config, *, observe):
+    """Verify the exported environment and the actual candidate before editing the DSH profile."""
+    from doctor import check
+
+    args = config.get("args", [])
+    env = config.get("env")
+    if (not isinstance(args, list) or not all(isinstance(arg, str) for arg in args)
+            or len(args) != 7 or args[:4] != ["serve", "--transport", "stdio", "--language"]
+            or not re.fullmatch(r"[a-zA-Z0-9_-]+", args[4]) or args[5] != "--tools"
+            or config.get("serverName") != "windows" or config.get("transport") != "stdio"
+            or config.get("toolLoading") != "on-demand"
+            or not isinstance(config.get("cwd"), str)
+            or Path(config["cwd"]) != Path(sys.executable).parents[2]):
+        raise ProfileError("Unexpected DSH candidate. Verify the exported server and directory.")
+    allowed = OBSERVE_TOOLS if observe else DESKTOP_TOOLS
+    if not set(args[-1].split(",")) <= allowed:
+        raise ProfileError("Unexpected DSH tool for this mode. Review the export.")
+    # Inherited shell settings must never disguise a missing DSH safety flag.
+    required = {
+        "WINDOWS_MCP_CLIENT": "deepseek-harness",
+        "WINDOWS_MCP_CONTROL": "true",
+        "WINDOWS_MCP_COOPERATIVE": "1",
+        "WINDOWS_MCP_POINTER": "virtual",
+    }
+    if not isinstance(env, dict) or any(env.get(key) != value for key, value in required.items()):
+        raise ProfileError("DSH requires deepseek-harness, CONTROL=true, COOPERATIVE=1 and POINTER=virtual.")
+    try:
+        report = await check(config, probe_status=True)
+    except (ValueError, RuntimeError) as exc:
+        raise ProfileError(f"Candidate stdio check failed: {exc}") from None
+    if not isinstance(report, dict):
+        raise ProfileError("No ControlStatus report from DSH candidate.")
+    checks = {
+        "build": DSH_BUILD,
+        "enabled": True,
+        "cooperative": True,
+        "pointer_mode": "virtual",
+        "timing.wait_mode": "intervention",
+        "timing.resume_idle_seconds": 3,
+        "timing.batch_wait_limit_seconds": 15,
+        "timing.auto_return_seconds": 8,
+        "notice.layout": "top_center",
+        "notice.exit": "physical_esc",
+        "capture_policy": "explicit_full_window_only",
+    }
+    missing = []
+    for key, expected in checks.items():
+        actual = report
+        for part in key.split("."):
+            actual = actual.get(part) if isinstance(actual, dict) else None
+        if actual != expected or (expected is True and actual is not True):
+            missing.append(key)
+    if missing:
+        raise ProfileError("DSH candidate ControlStatus mismatch: " + ", ".join(missing))
+    mode = "observe" if observe else "standard"
+    print(f"OK: {DSH_BUILD} | {mode} | virtual | cooperative | intervention 3/15/8 | physical Esc | task timeout supported")
 
 
 def check_conflicts(obj):
@@ -212,14 +275,13 @@ def running(command):
 
 
 def main():
-    from doctor import check
-
     parser = argparse.ArgumentParser()
     parser.add_argument("profile", type=Path)
     parser.add_argument("export", type=Path)
     parser.add_argument("version")
     parser.add_argument("profile_hash")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--observe", action="store_true")
     args = parser.parse_args()
     path = args.profile / "cordis.patch.yml"
     original = path.read_bytes()
@@ -227,7 +289,7 @@ def main():
         raise ProfileError("Profile changed while installing dependencies. Re-run setup.")
     entry = server_entry(args.export)
     config = entry["config"]
-    asyncio.run(check(config))
+    asyncio.run(check_candidate(config, observe=args.observe))
     snippet = args.export / "dsh.manager.patch.yml"
     snippet.write_text(
         yaml.safe_dump([{"insert": [entry]}], sort_keys=False, allow_unicode=True, width=512),

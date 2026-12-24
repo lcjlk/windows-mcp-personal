@@ -53,8 +53,11 @@ def _control(point):
 
 
 def _recheck(point):
-    if (point, _window(point)) != _position:
+    hwnd = _window(point)
+    if (point, hwnd) != _position:
         raise Unavailable("窗口已变化，请重新观察")
+    from windows_mcp.desktop.excel_guard import guard_recovery_dialog
+    guard_recovery_dialog(hwnd)
 
 
 def _pattern(control, kind):

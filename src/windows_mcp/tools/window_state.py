@@ -30,6 +30,7 @@ from windows_mcp.desktop.text_finder import EscapeAbortedError, escape_guard
 from windows_mcp.desktop.window_access import input_warning
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import activity, with_analytics
+from windows_mcp.tools import query_budget
 
 logger = logging.getLogger(__name__)
 
@@ -614,6 +615,7 @@ def capture_window_state_text(
     pending: list[_WindowSnapshot] | None = None,
     ctx: Context | None = None,
     vision_enabled: bool | None = None,
+    budget_reads: bool = False,
 ) -> tuple[str, int, list[int] | None]:
     """抓取目标窗口精简 UIA 树；update_cache=True 时才更新交付给模型的基线与 rev。"""
     global _REV_SEQ
@@ -624,17 +626,21 @@ def capture_window_state_text(
         raise RuntimeError("[TARGET_CHANGED] 窗口与截图绑定不一致。")
     region = list(capture_target.rect) if capture_target else get_window_capture_region(f"hwnd:{hwnd}")
     clamped_max = max(20, min(500, int(max_nodes)))
+    scope = (query or "").strip().casefold()
+    session = vision._session_key(ctx)
+    budget = None
+    if budget_reads:
+        budget = query_budget.begin(session, stamp, title, region, filtered=bool(scope))
 
     elements, sig_map, settle_status, partial = _extract_settled_tree(
         hwnd, max_nodes=clamped_max, wait_settled=wait_settled, settle_timeout=settle_timeout
     )
     if _state_stamp(hwnd, title) != stamp:
         raise RuntimeError("[TARGET_CHANGED] 读取期间窗口身份已变化，请刷新 WindowState。")
-    scope = (query or "").strip().casefold()
+    hint = query_budget.observe(budget, elements, sig_map)
     if scope:
         elements = {i: e for i, e in elements.items() if scope in e["name"].casefold()}
         sig_map = {e["key"]: sig_map[e["key"]] for e in elements.values()}
-    session = vision._session_key(ctx)
     with _CACHE_LOCK:
         previous = _CACHE.get(hwnd)
         if previous and (not session or previous.session != session
@@ -711,6 +717,8 @@ def capture_window_state_text(
         lines.append(f"Elapsed={dt_ms:.0f}ms{settle_tag} Region={region}")
     if vision_enabled and not (unchanged and previous.vision_enabled):
         lines.append("[Vision=ON]")
+    if hint:
+        lines.append(hint)
     if update_cache:
         snapshot = _WindowSnapshot(rev, sig_map, elements, next_index, title, region, scope,
                                    stamp, session, vision_enabled)
@@ -808,18 +816,27 @@ def register(mcp, *, get_desktop, get_analytics):
         if target:
             window = f"hwnd:{target.key[0]}"
         if want_text:
-            text_out, hwnd, region = capture_window_state_text(
-                window,
-                diff=use_diff,
-                max_nodes=max_nodes,
-                wait_settled=use_settle,
-                settle_timeout=settle_timeout,
-                query=query,
-                capture_target=target,
-                pending=pending,
-                ctx=ctx,
-                vision_enabled=vision_enabled,
-            )
+            try:
+                text_out, hwnd, region = capture_window_state_text(
+                    window,
+                    diff=use_diff,
+                    max_nodes=max_nodes,
+                    wait_settled=use_settle,
+                    settle_timeout=settle_timeout,
+                    query=query,
+                    capture_target=target,
+                    pending=pending,
+                    ctx=ctx,
+                    vision_enabled=vision_enabled,
+                    budget_reads=not want_shot,
+                )
+            except query_budget.QueryLimit as stop:
+                # A rate-limited call may have skipped the normal UIA tree checkpoints.
+                escape_guard.check()
+                if activity.cancelled():
+                    return "[CANCELLED] 已取消读取窗口。"
+                activity.count("query_stops")
+                return str(stop)
         else:
             t0 = time.perf_counter()
             hwnd, title, _ = resolve_window_hwnd(window)

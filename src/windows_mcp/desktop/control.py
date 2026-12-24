@@ -17,6 +17,7 @@ from windows_mcp.desktop.control_context import (
 )
 from windows_mcp.desktop.control_ledger import InputLedger
 from windows_mcp.desktop import control_hooks
+from windows_mcp.infrastructure import activity
 from windows_mcp.desktop.control_worker import run_control_worker
 from windows_mcp.desktop.control_win32 import (
     _MouseHookData as _MouseHookData,  # Keep hook test helpers on this module.
@@ -334,6 +335,10 @@ class ControlCoordinator:
             # Time-bound the input suppression lease when an in-flight call stalls.
             self.lease_expirations += 1
             return self._set_locked("ready")
+        # A DSH task may expire between calls (for example during inference).
+        # Live requests stop at a checkpoint so they retain the timeout reason.
+        if self._state == "ai" and not self._active_calls and activity.task_expired():
+            return self._set_locked("ready")
         # Otherwise AI control ends on release(), a user takeover, or shutdown.
         return False
 
@@ -481,6 +486,7 @@ class ControlCoordinator:
         token = current_token.get()
         if token is not None:
             self.checkpoint(token)
+        activity.check_task_deadline()
 
     def record_step_current(self) -> None:
         counter = current_steps.get()

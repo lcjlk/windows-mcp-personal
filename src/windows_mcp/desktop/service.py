@@ -19,7 +19,7 @@ from windows_mcp.tree.views import (
 )
 from PIL import ImageFont, ImageDraw, Image
 from windows_mcp.tree.service import Tree, _excluded_process_names, _window_process_name
-from windows_mcp.desktop import window_capture
+from windows_mcp.desktop import excel_guard, window_capture
 from windows_mcp.desktop.control import SHORTCUT_MARK, get_controller
 from windows_mcp.desktop import virtual_pointer as vp
 from windows_mcp.infrastructure import safe_get
@@ -1013,6 +1013,7 @@ class Desktop:
             owner.checkpoint_current()
             uia.SetCursorPos(x, y)
             return ""
+        excel_guard.guard_recovery_dialog()
         # Ask before clicking: a click that opens its own dialog must not look blocked.
         blocked = self._modal_dialog_warning(x, y)
         control_overlay.ripple(x, y)
@@ -1082,6 +1083,7 @@ class Desktop:
             note = vp.write((x, y), text, clear, caret_position, press_enter)
             owner.record_step_current()
             return note
+        excel_guard.guard_recovery_dialog()
         uia.Click(x, y)
         owner.record_step_current()
         if caret_position in ("start", "end"):
@@ -1112,6 +1114,7 @@ class Desktop:
             # while reducing key-loss; each character is a cancellation point.
             for ch in text:
                 owner.checkpoint_current()
+                excel_guard.guard_recovery_dialog()
                 uia.SendKeys(_escape_text_for_sendkeys(ch), interval=0.04, waitTime=0.05)
                 owner.record_step_current()
         if clear or text:
@@ -1123,6 +1126,7 @@ class Desktop:
                 raise RuntimeError(" ".join(note for note in notes if note))
         if press_enter:
             owner.checkpoint_current()
+            excel_guard.guard_recovery_dialog()
             uia.SendKeys("{Enter}", waitTime=0.05)
             owner.record_step_current()
         return " ".join(note for note in notes if note)
@@ -1594,6 +1598,7 @@ class Desktop:
         } else .02
         owner = get_controller()
         owner.checkpoint_current()
+        excel_guard.guard_recovery_dialog()
         held: list[int] = []
         failure: Exception | None = None
         try:
@@ -1603,6 +1608,8 @@ class Desktop:
                 sleep(.012 if fast_grid else .02)
             deferred = fast_grid and grid_preflight() is False
             if not deferred:
+                if held and not fast_grid:
+                    excel_guard.guard_recovery_dialog()
                 _send_shortcut_vk(vks[-1], True)
                 sleep(.012 if fast_grid else spacing)
                 _send_shortcut_vk(vks[-1], False)
@@ -1648,6 +1655,7 @@ class Desktop:
                 )
             for x, y in points:
                 owner.checkpoint_current()
+                excel_guard.guard_recovery_dialog()
                 uia.Click(x, y, waitTime=0.2)
                 owner.record_step_current()
                 sleep(0.5)
