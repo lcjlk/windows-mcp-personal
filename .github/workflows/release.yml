@@ -129,6 +129,30 @@ jobs:
 
           NOTES
             echo "[中文说明](https://github.com/$GH_REPO/blob/$tag/README.md#new-zh) · [English guide](https://github.com/$GH_REPO/blob/$tag/README.md#new-en)" >> notes.md
+          elif [[ "$tag" == v0.8.0 ]]; then
+            title="$title · Excel 回读、协作恢复与整窗视觉"
+            cat >> notes.md <<'NOTES'
+
+          ## 中文
+
+          本版基于 r10。解压到新目录，运行 `Install.cmd --check`，替换导出的客户端配置并重启 MCP 服务。用 `ControlStatus(details=true)` 核对 `coop-3.15.8-r10`、`cooperative=true` 和虚拟指针。
+
+          - Excel 默认回读粘贴结果。严格模式核对公式原文。遇到 `DISPATCHED_ONCE` 请检查现场，禁止重复派发。
+          - 共享输入静默 3 秒后核对焦点，每次独立干预共用 15 秒预算。保留 8 秒空闲返回、顶部提示和实体 Esc 急停。
+          - 整窗截图排除提示层。同帧与视觉缓存按会话隔离。可选视觉通过 `Setup-Vision.cmd` 配置，只有授权后才发送完整窗口和问题。
+          - 单机复测通过 100 次双格粘贴、40 个公式和 30 次图表关联改写。其他程序争用剪贴板仍可能中断写入。连续 Alt+Tab 后窗口可能停在系统菜单中。
+
+          ## English
+
+          Built from r10. Extract to a new directory, run `Install.cmd --check`, replace the exported client entry and restart the MCP server. Check `ControlStatus(details=true)` for `coop-3.15.8-r10`, cooperative mode and a virtual pointer.
+
+          - Excel verifies pasted values. Strict mode checks formula text. Inspect the target on `DISPATCHED_ONCE` and never replay the action automatically.
+          - Focus recovery checks for 3 quiet seconds with a 15-second budget per intervention. The 8-second idle return, top indicator and physical Esc stop remain available.
+          - Full-window capture excludes the indicator. Frame and vision caches are session-scoped. Optional vision uses `Setup-Vision.cmd` and requires authorization before sending the entire window and question.
+          - One Windows test system verified 100 two-cell pastes, 40 formulas and 30 chart-linked edits. Clipboard contention can still interrupt a write. Repeated Alt+Tab can leave a window in system menu mode.
+
+          NOTES
+            echo "[中文说明](https://github.com/$GH_REPO/blob/$tag/README.md#new-zh) · [English guide](https://github.com/$GH_REPO/blob/$tag/README.md#new-en)" >> notes.md
           fi
           gh release create "$tag" Windows-MCP-Personal.zip SHA256SUMS.txt --verify-tag --target "$GITHUB_SHA" --draft --title "$title" --notes-file notes.md --generate-notes
           gh release edit "$tag" --draft=false

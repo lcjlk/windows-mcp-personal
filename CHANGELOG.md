@@ -1,4 +1,15 @@
-# Windows-MCP Custom
+# Windows MCP Personal
+
+## v0.8.0 · r10
+
+- Excel 粘贴支持核对原值、公式原文及计算结果。识别尺寸提示和明确拒绝，派发后只复核，不重放。
+- 协作模式采用每次干预独立的等待预算，保留可视虚拟鼠标、实体 Esc 急停和 3、15、8 秒机制。
+- 整窗截图排除提示层，窗口树、同帧及可选视觉缓存按会话隔离。安装包包含视觉向导，不包含凭据。
+- 升级时重新导出客户端配置，重启服务。连续切窗后若应用停留在系统菜单中，请先核对焦点。
+
+Excel can verify the previous value, formula text and calculated result. After dispatch, the service only checks the result. Shared control keeps a separate wait budget per intervention and a physical Esc stop. Full-window capture excludes overlays. Vision and frame caches are isolated by session. Export fresh client settings and restart after upgrading. Check focus if repeated Alt+Tab leaves a system menu active.
+
+## Windows-MCP Custom history
 
 ## 1.0.0 · 首个独立发行版
 

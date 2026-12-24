@@ -4,7 +4,7 @@ description: >-
   当需要通过 windows-mcp 操作 Windows 原生桌面软件时按需激活：直接在当前对话使用
   WindowState（窗口绑定+增量 UI 树 Diff+[#idx] 索引）、Batch 批量动作（含 UIA 原生直调、
   if_text/while_not_text 轻量控制流、window 自动绑定矩形）、click_text/wait_text 离线文字定位、
-  Esc 急停与自适应 默认上限 8000B 内联 JPEG 截图（免额外 read_file）。
+  实体 Esc 急停与指定软件的整窗截图。
 ---
 
 # Windows 桌面极速操作规范
@@ -16,16 +16,16 @@ description: >-
 
 ## 2. WindowState（多页面 / 复杂窗口状态工具）
 - `WindowState(window="设置", diff=True, include_text=True, include_screenshot=False, wait_settled=False)`：
-  - 按窗口标题子串自动锁定目标窗口（支持 `"微信|Weixin"` 多别名），免手算全屏 `region`。
+  - 窗口名有歧义时先核对句柄，传入 `window="hwnd:编号"`。仅允许截取指定软件的完整窗口。
   - 默认 `diff=True`：返回 `rev=<N>`（快照版本）、`partial=True`（若截断）及与坐标解耦的稳定身份 Diff，带 `selected`/`checked`/`disabled` 状态和 `[inv,sel,val,exp,tog]` 标记。
   - 返回的 `[#idx]` 可直接传给 `Batch` 的 `click_idx` / `set_value(index=..., rev=<N>)`（传入过期 `rev` 会安全拒绝防误点）。
-  - 需要看视觉画面时设 `include_screenshot=True`：保守硬上限 **`8000B`** 直内联（超限明确返回 `ImgOmitted`）。
+  - 需要图像时设 `include_screenshot=True`。显式传入 `diff=True` 可省去重复图像，`diff=False` 强制重新读取完整窗口。
   - 页面刚跳转怕还在加载时设 `wait_settled=True`（空树快速返回 `Settled=Empty`，不再白等超时）。
 
 ## 3. Batch 速查（动作 + 状态合一 + 跨页读数，压缩到 2~3 轮）
 直接调用 `windows-mcp` 的 `Batch`，把确定连贯的步骤合并进 1 次调用：
 - 顶层常用开关：
-  - `window`: 传入窗口名（如 `"设置"` 或 `"微信|Weixin"`）自动绑定窗口及弹窗矩形截图、默认失焦中止并缩小定位范围。
+  - `window` 绑定唯一窗口。需要切换时用显式的 `switch`，弹窗用 `await_window` 核对。
   - **`return_state: true`**：执行完直接在同一轮返回目标窗口的增量 `Diff` 与最新 `[#idx]`/`rev`。
   - **`wait_settled: true`**（可配 `settle_timeout: 1.5`）：切换页面后自动等异步控件加载稳定再抓 `Diff` / 截图（内部等待不污染基线 `rev`）。
   - 真实分阶段计时：返回头自动拆解 `total=...s (act=..., state=..., shot=..., ops=...)`。
@@ -59,10 +59,10 @@ description: >-
   - **有界轻量控制流（嵌套 ≤2，循环 ≤20，共享总动作预算 120，全程 Esc 急停）**：
     - `{"op": "if_text", "text": "允许", "then": [{"op": "click_text", "text": "允许"}], "else": []}`
     - `{"op": "while_not_text", "text": "关于", "steps": [{"op": "scroll", "direction": "down", "wheel_times": 5}], "max_iters": 8, "safe_margin_bottom": 120}`
-- `expect_window`: 允许的标题子串，支持 `"微信|Weixin"` 或 `["微信", "Weixin"]`，失焦立即中止防误点（未传时默认继承 `window`）。
-- `screenshot_after: true`（配合 `window` 或 `region`）：**默认自适应压到 ≤ 9.2KB JPEG**（若原 PNG 更小则直返无损 PNG），宿主直接内联显示图片，**不需要再调 `read_file`！**
+- 失焦时等待恢复。点击、滚轮或按键后静默 3 秒，每次干预最多等待 15 秒。完成任务或等待用户前调用 `ControlStatus(release=true)`。
+- `screenshot_after: true` 配合明确的 `window` 使用。禁止截取区域、整屏和提示层。保存原图用 `save_path`。
   - 按返回文本 `Origin=(ox,oy)` 和 `Scale=s` 换算坐标：`屏幕坐标 = 图片像素 * s + Origin`。
-  - 只有极小文字实在看不清时，才传 `inline_max_bytes: 0` 或 `image_format: "png"`。
+  - 表格数据用 `paste`，核对目标表、起点和原值。出现 `DISPATCHED_ONCE` 先检查实际内容，禁止重复派发。
 
 ## 4. 安全急停（Esc）与隐私
 - 用户在执行过程中按下物理 **`Esc`** 会立即中止操作并返回 **`[ESC_ABORT]`**。**一旦看到 `[ESC_ABORT]`，必须立刻停手并向用户汇报，严禁自动重试或继续操作屏幕。**

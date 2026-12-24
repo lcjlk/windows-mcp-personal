@@ -4,6 +4,8 @@ Derived from [MythrynOS/windows-mcp-custom 1.0.1](https://github.com/MythrynOS/w
 
 Personal 0.6.0 added a shared desktop input queue across local clients. Personal 0.7.0 adds control name filtering, shorter tool replies, target identity checks for virtual clicks and a local inactivity timer for returning to the original client.
 
+Personal 0.8.0 adds cooperative input recovery, Excel readback, full-window capture and optional vision. Personal also updated the adapted UI Automation clipboard code in core.py to mark temporary grid text for exclusion from Windows clipboard history and cloud sync.
+
 ## Personal distribution and third-party notices
 
 Personal is an independent downstream distribution maintained by lcjlk. Its release and support are separate from CursorTouch and MythrynOS. The original MIT license is reproduced in [LICENSE.md](LICENSE.md).

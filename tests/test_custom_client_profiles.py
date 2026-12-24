@@ -62,6 +62,8 @@ def test_current_permissions(project, flags):
     assert entry["env"]["WINDOWS_MCP_POINTER"] == "virtual"
     assert entry["env"]["WINDOWS_MCP_COMPACT"] == "1"
     assert entry["env"]["WINDOWS_MCP_PROGRESS"] == "1"
+    assert entry["env"]["WINDOWS_MCP_CONTROL"] == "true"
+    assert entry["env"]["WINDOWS_MCP_COOPERATIVE"] == "1"
     tools = set(entry["args"][-1].split(","))
     if "-Observe" in flags:
         assert tools == {"WindowState", "DisplayInventory"}
@@ -69,6 +71,20 @@ def test_current_permissions(project, flags):
         assert len(tools) == 12 and {"Batch", "Click"} <= tools
         assert tools.isdisjoint({"Registry", "PowerShell", "FileSystem"})
     assert invoke(project, "-ExportClients", "out").returncode != 0
+
+
+def test_cooperative_export_preserves_overrides_and_excludes_credentials(project):
+    settings = {"env": {"WINDOWS_MCP_WAIT_MODE": "batch", "WINDOWS_MCP_RETURN_AFTER": "12",
+                        "WINDOWS_MCP_COOPERATIVE": "0", "VISION_API_KEY": "private-example"}}
+    (project / "custom/settings.local.json").write_text(json.dumps(settings), encoding="utf8")
+    result = invoke(project, "-ExportClients", "out")
+    assert result.returncode == 0, result.stderr
+    env = read_entry(project)["env"]
+    assert env["WINDOWS_MCP_WAIT_MODE"] == "batch"
+    assert env["WINDOWS_MCP_RETURN_AFTER"] == "12"
+    assert env["WINDOWS_MCP_COOPERATIVE"] == "0"
+    for path in (project / "out").iterdir():
+        assert "private-example" not in path.read_text("utf8")
 
 
 def test_admin_requires_explicit_choice(project):
